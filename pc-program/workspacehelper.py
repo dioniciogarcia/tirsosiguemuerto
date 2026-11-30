@@ -67,14 +67,99 @@ else:
 CONFIG_PATH = os.path.join(HERE, "config.json")
 LOG_PATH = os.path.join(HERE, "workspacehelper.log")
 
+# Current PC program version, and where to check for a newer one.
+APP_VERSION = "1.1.0"
+PC_VERSION_URL = ("https://github.com/dioniciogarcia/tirsosiguemuerto/"
+                  "releases/download/latest/pc-version.txt")
+PC_EXE_URL = ("https://github.com/dioniciogarcia/tirsosiguemuerto/"
+              "releases/download/latest/WorkspaceHelper.exe")
+
 
 def msgbox(text, title="WorkspaceHelper"):
     """Show a Windows pop-up so errors aren't silent. Falls back to the log."""
     try:
         import ctypes
-        ctypes.windll.user32.MessageBoxW(0, text, title, 0x10)  # 0x10 = error icon
+        ctypes.windll.user32.MessageBoxW(0, text, title, 0x40)  # 0x40 = info icon
     except Exception:
         log("%s: %s" % (title, text))
+
+
+def ask_yesno(text, title="WorkspaceHelper"):
+    """Windows Yes/No dialog. Returns True on Yes."""
+    try:
+        import ctypes
+        # MB_YESNO (0x4) | MB_ICONQUESTION (0x20); IDYES == 6
+        return ctypes.windll.user32.MessageBoxW(0, text, title, 0x24) == 6
+    except Exception:
+        return False
+
+
+def _version_tuple(v):
+    try:
+        return tuple(int(x) for x in str(v).strip().split("."))
+    except Exception:
+        return (0,)
+
+
+def check_for_update(show_up_to_date=True):
+    """Compare APP_VERSION with the published version and self-update on Yes."""
+    if not getattr(sys, "frozen", False):
+        msgbox("Updates apply to the installed WorkspaceHelper.exe, not when "
+               "running the script.", "WorkspaceHelper")
+        return
+    try:
+        r = requests.get(PC_VERSION_URL, timeout=15)
+        latest = r.text.strip().splitlines()[0].strip() if r.status_code == 200 else None
+    except Exception as e:
+        latest = None
+        log("Update check failed: %s" % e)
+    if not latest:
+        msgbox("Could not check for updates. Check your connection and try again.")
+        return
+    if _version_tuple(latest) <= _version_tuple(APP_VERSION):
+        if show_up_to_date:
+            msgbox("You're on the latest version (%s)." % APP_VERSION)
+        return
+    if not ask_yesno("A new version is available (%s).\nYou have %s.\n\n"
+                     "Update now? WorkspaceHelper will restart."
+                     % (latest, APP_VERSION)):
+        return
+    cur = sys.executable
+    folder = os.path.dirname(cur)
+    newexe = os.path.join(folder, "WorkspaceHelper_new.exe")
+    try:
+        with requests.get(PC_EXE_URL, stream=True, timeout=180) as resp:
+            resp.raise_for_status()
+            with open(newexe, "wb") as f:
+                for chunk in resp.iter_content(8192):
+                    if chunk:
+                        f.write(chunk)
+    except Exception as e:
+        msgbox("Download failed: %s" % e)
+        return
+    if os.path.getsize(newexe) < 1_000_000:
+        try:
+            os.remove(newexe)
+        except Exception:
+            pass
+        msgbox("The download looked incomplete. Please try again.")
+        return
+    # A tiny .bat waits for this process to exit, swaps the exe, and relaunches.
+    bat = os.path.join(folder, "_wh_update.bat")
+    try:
+        with open(bat, "w", encoding="utf-8") as f:
+            f.write("@echo off\r\n")
+            f.write("timeout /t 2 /nobreak >nul\r\n")
+            f.write('move /y "%s" "%s" >nul\r\n' % (newexe, cur))
+            f.write('start "" "%s"\r\n' % cur)
+            f.write('del "%%~f0"\r\n')
+        subprocess.Popen(["cmd", "/c", bat],
+                         creationflags=0x08000000)  # CREATE_NO_WINDOW
+    except Exception as e:
+        msgbox("Could not start the updater: %s" % e)
+        return
+    log("Updating to %s; restarting." % latest)
+    os._exit(0)
 
 
 # ----------------------------------------------------------------------------
@@ -261,6 +346,19 @@ class Helper:
             except Exception:
                 pass
         return False
+
+    def _battery(self):
+        """Return {"percent": int, "charging": bool} or None (desktop / no battery)."""
+        if not psutil or not hasattr(psutil, "sensors_battery"):
+            return None
+        try:
+            b = psutil.sensors_battery()
+            if b is None:
+                return None
+            return {"percent": int(round(b.percent)),
+                    "charging": bool(b.power_plugged)}
+        except Exception:
+            return None
 
     def _resolve_desktime_path(self):
         """Find DeskTime.exe even if the configured path is wrong."""
@@ -508,6 +606,8 @@ class Helper:
                     "device_name": self.cfg["device_name"],
                     "desktime_running": self.desktime_is_running(),
                     "shutdown_at": self.shutdown_at,
+                    "battery": self._battery(),
+                    "version": APP_VERSION,
                 }
                 self.fb.patch(self.base + "/status", status)
 
@@ -561,10 +661,14 @@ def run_with_tray(helper):
             pass
         icon.stop()
 
+    def on_update(icon, item):
+        threading.Thread(target=lambda: check_for_update(True), daemon=True).start()
+
     # Minimal menu: clicking the icon does nothing; everything is controlled
-    # from the phone. Only Quit is kept so it can be closed.
+    # from the phone. Check for updates and Quit are the only actions.
     menu = pystray.Menu(
-        pystray.MenuItem("WorkspaceHelper (running)", None, enabled=False),
+        pystray.MenuItem("WorkspaceHelper v%s" % APP_VERSION, None, enabled=False),
+        pystray.MenuItem("Check for updates", on_update),
         pystray.MenuItem("Quit", on_quit),
     )
     icon = pystray.Icon("WorkspaceHelper", make_tray_image(),

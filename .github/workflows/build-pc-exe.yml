@@ -35,6 +35,14 @@ jobs:
         working-directory: pc-program
         run: pyinstaller --noconsole --onefile --name WorkspaceHelper workspacehelper.py
 
+      - name: Write version marker
+        working-directory: pc-program
+        shell: bash
+        run: |
+          VER=$(grep -m1 'APP_VERSION =' workspacehelper.py | sed 's/.*"\(.*\)".*/\1/')
+          echo "$VER" > dist/pc-version.txt
+          cat dist/pc-version.txt
+
       - name: Upload as a build artifact
         uses: actions/upload-artifact@v4
         with:
@@ -46,4 +54,6 @@ jobs:
         with:
           tag_name: latest
           name: Latest build
-          files: pc-program/dist/WorkspaceHelper.exe
+          files: |
+            pc-program/dist/WorkspaceHelper.exe
+            pc-program/dist/pc-version.txt

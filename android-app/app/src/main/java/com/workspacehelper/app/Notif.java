@@ -14,6 +14,7 @@ import androidx.core.app.NotificationManagerCompat;
 public class Notif {
     static final String CH = "wh_status";
     static final int ID = 100;
+    static final int BATT_ID = 101;
 
     public static void ensureChannel(Context ctx) {
         if (Build.VERSION.SDK_INT >= 26) {
@@ -37,13 +38,32 @@ public class Notif {
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .setAutoCancel(true)
                 .setContentIntent(open)
-                .addAction(0, "Stop DeskTime", action(ctx, 1, "desktime_stop"))
-                .addAction(0, "F9", action(ctx, 2, "mouse_start"));
+                .addAction(0, "Stop DeskTime", action(ctx, 1, "desktime_stop"));
 
         try {
             NotificationManagerCompat.from(ctx).notify(ID, b.build());
         } catch (SecurityException ignored) {
             // POST_NOTIFICATIONS not granted - nothing to do.
+        }
+    }
+
+    // A PC battery alert (unplugged / low). Separate id so it doesn't replace
+    // the offline notification.
+    public static void battery(Context ctx, String text) {
+        ensureChannel(ctx);
+        int flags = PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT;
+        PendingIntent open = PendingIntent.getActivity(
+                ctx, 0, new Intent(ctx, MainActivity.class), flags);
+        NotificationCompat.Builder b = new NotificationCompat.Builder(ctx, CH)
+                .setSmallIcon(android.R.drawable.ic_lock_idle_low_battery)
+                .setContentTitle("WorkspaceHelper")
+                .setContentText(text)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setAutoCancel(true)
+                .setContentIntent(open);
+        try {
+            NotificationManagerCompat.from(ctx).notify(BATT_ID, b.build());
+        } catch (SecurityException ignored) {
         }
     }
 

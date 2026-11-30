@@ -148,6 +148,10 @@ fun WatchScreen(prefs: SharedPreferences) {
     val hours = status?.optJSONObject("hours")
     val secs = hours?.optLong("desktimeTime") ?: 0L
     val prod = hours?.optDouble("productivity") ?: 0.0
+    val activeTask = hours?.optJSONObject("activeProject")?.let {
+        it.optString("name", "").ifEmpty { it.optString("title", "") }
+    } ?: ""
+    val battery = status?.optJSONObject("battery")
 
     Scaffold(
         timeText = { TimeText() },
@@ -217,22 +221,44 @@ fun WatchScreen(prefs: SharedPreferences) {
                         Text(hms(secs) + "  ·  ${prod.toInt()}%",
                             fontSize = 12.sp, color = MaterialTheme.colors.onBackground)
                     }
+                    if (running && activeTask.isNotEmpty()) {
+                        Text(activeTask, fontSize = 11.sp, color = Muted,
+                            textAlign = TextAlign.Center, maxLines = 2,
+                            modifier = Modifier.padding(top = 2.dp, start = 6.dp, end = 6.dp))
+                    }
+                    if (battery != null) {
+                        val pct = battery.optInt("percent", -1)
+                        val charging = battery.optBoolean("charging", false)
+                        if (pct >= 0) {
+                            Text(
+                                (if (charging) "⚡ " else "") + "$pct%",
+                                fontSize = 11.sp,
+                                color = if (pct < 20 && !charging) Rose else Muted,
+                                modifier = Modifier.padding(top = 2.dp)
+                            )
+                        }
+                    }
                 }
             }
 
+            // DeskTime On/Off toggle (confirm first)
             item {
                 Chip(
-                    onClick = { pending = "desktime_start" to t("Open DeskTime?", "¿Abrir DeskTime?") },
-                    label = { Text(t("Open DeskTime", "Abrir DeskTime")) },
-                    colors = ChipDefaults.primaryChipColors(backgroundColor = Violet),
-                    modifier = Modifier.fillMaxWidth()
-                )
-            }
-            item {
-                Chip(
-                    onClick = { pending = "desktime_stop" to t("Close DeskTime?", "¿Cerrar DeskTime?") },
-                    label = { Text(t("Close DeskTime", "Cerrar DeskTime")) },
-                    colors = ChipDefaults.secondaryChipColors(),
+                    onClick = {
+                        pending = if (running)
+                            "desktime_stop" to t("Turn DeskTime off?", "¿Apagar DeskTime?")
+                        else
+                            "desktime_start" to t("Turn DeskTime on?", "¿Encender DeskTime?")
+                    },
+                    label = { Text(t("DeskTime", "DeskTime")) },
+                    secondaryLabel = {
+                        Text(
+                            if (running) t("On", "Encendido") else t("Off", "Apagado"),
+                            color = if (running) Green else Muted
+                        )
+                    },
+                    colors = if (running) ChipDefaults.primaryChipColors(backgroundColor = Violet)
+                    else ChipDefaults.secondaryChipColors(),
                     modifier = Modifier.fillMaxWidth()
                 )
             }

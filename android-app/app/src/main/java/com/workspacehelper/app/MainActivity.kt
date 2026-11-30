@@ -268,6 +268,10 @@ fun HomeScreen(status: JSONObject?, cmd: (String, String) -> Unit, cmdAuth: (Str
     val hours = status?.optJSONObject("hours")
     val total = hours?.optLong("desktimeTime") ?: 0
     val prod = hours?.optDouble("productivity") ?: 0.0
+    val activeTask = hours?.optJSONObject("activeProject")?.let {
+        it.optString("name", "").ifEmpty { it.optString("title", "") }
+    } ?: ""
+    val battery = status?.optJSONObject("battery")
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
 
     Column(
@@ -316,16 +320,31 @@ fun HomeScreen(status: JSONObject?, cmd: (String, String) -> Unit, cmdAuth: (Str
                 modifier = Modifier.fillMaxWidth().height(7.dp).clip(RoundedCornerShape(99.dp)),
                 color = Green, trackColor = MaterialTheme.colorScheme.surfaceVariant
             )
+            if (running && activeTask.isNotEmpty()) {
+                Spacer(Modifier.height(11.dp))
+                Text(Lang.t("ACTIVE TASK", "TAREA ACTIVA"), fontSize = 10.sp,
+                    letterSpacing = 1.2.sp, color = muted, fontWeight = FontWeight.SemiBold)
+                Text(activeTask, fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 2)
+            }
         }
+
+        if (battery != null) {
+            Spacer(Modifier.height(12.dp))
+            BatteryCard(battery)
+        }
+
         Spacer(Modifier.height(12.dp))
         Text(Lang.t("CONTROLS", "CONTROLES"), fontSize = 11.sp, letterSpacing = 1.5.sp, color = muted, fontWeight = FontWeight.SemiBold)
         Spacer(Modifier.height(8.dp))
 
         ControlCard(
-            title = Lang.t("DeskTime process", "Proceso DeskTime"), subtitle = Lang.t("Open or close tracking", "Abrir o cerrar seguimiento"),
+            title = Lang.t("DeskTime process", "Proceso DeskTime"), subtitle = Lang.t("Tap to turn on or off", "Toca para encender o apagar"),
             icon = Icons.Filled.PowerSettingsNew, iconBg = Color(0xFF201C33), iconTint = Violet2,
-            onStart = { cmdAuth("desktime_start", "{}", Lang.t("Confirm opening DeskTime", "Confirma abrir DeskTime")) },
-            onStop = { cmdAuth("desktime_stop", "{}", Lang.t("Confirm closing DeskTime", "Confirma cerrar DeskTime")) },
+            running = running,
+            onToggle = { wantOn ->
+                if (wantOn) cmdAuth("desktime_start", "{}", Lang.t("Confirm opening DeskTime", "Confirma abrir DeskTime"))
+                else cmdAuth("desktime_stop", "{}", Lang.t("Confirm closing DeskTime", "Confirma cerrar DeskTime"))
+            },
             onTimer = { m -> cmd("desktime_timer", """{"minutes":$m,"direction":"open_then_close"}""") }
         )
         Spacer(Modifier.height(11.dp))
@@ -353,7 +372,7 @@ fun HomeScreen(status: JSONObject?, cmd: (String, String) -> Unit, cmdAuth: (Str
 @Composable
 fun ControlCard(
     title: String, subtitle: String, icon: ImageVector, iconBg: Color, iconTint: Color,
-    onStart: () -> Unit, onStop: () -> Unit, onTimer: (Int) -> Unit
+    running: Boolean, onToggle: (Boolean) -> Unit, onTimer: (Int) -> Unit
 ) {
     var sel by remember { mutableStateOf(-1) }
     Card(shape = RoundedCornerShape(18.dp)) {
@@ -368,15 +387,12 @@ fun ControlCard(
                     Text(title, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                     Text(subtitle, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
-                FilledTonalButton(onClick = onStart,
-                    colors = ButtonDefaults.filledTonalButtonColors(containerColor = Color(0xFF10271F), contentColor = Green),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
-                ) { Text(Lang.t("Start", "Iniciar")) }
-                Spacer(Modifier.width(7.dp))
-                FilledTonalButton(onClick = onStop,
-                    colors = ButtonDefaults.filledTonalButtonColors(containerColor = Color(0xFF2A1619), contentColor = Rose),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
-                ) { Text(Lang.t("Stop", "Detener")) }
+                Text(
+                    if (running) "On" else "Off", fontSize = 14.sp, fontWeight = FontWeight.Bold,
+                    color = if (running) Green else MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.width(8.dp))
+                Switch(checked = running, onCheckedChange = { onToggle(it) })
             }
             Spacer(Modifier.height(8.dp))
             Row {
@@ -386,6 +402,35 @@ fun ControlCard(
                         modifier = Modifier.weight(1f).padding(end = if (i < 2) 8.dp else 0.dp))
                 }
             }
+        }
+    }
+}
+
+@Composable
+fun BatteryCard(b: JSONObject) {
+    val pct = b.optInt("percent", -1)
+    val charging = b.optBoolean("charging", false)
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    val color = when {
+        pct in 0..19 -> Rose
+        charging -> Green
+        else -> MaterialTheme.colorScheme.onSurface
+    }
+    Card(shape = RoundedCornerShape(18.dp)) {
+        Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+            Icon(
+                if (charging) Icons.Filled.BatteryChargingFull else Icons.Filled.BatteryStd,
+                null, tint = color, modifier = Modifier.size(24.dp)
+            )
+            Spacer(Modifier.width(11.dp))
+            Column(Modifier.weight(1f)) {
+                Text(Lang.t("PC battery", "Batería de la PC"), fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                Text(
+                    if (charging) Lang.t("Charging", "Cargando") else Lang.t("Not charging", "Sin cargar"),
+                    fontSize = 11.sp, color = muted
+                )
+            }
+            if (pct >= 0) Text("$pct%", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = color)
         }
     }
 }
