@@ -145,6 +145,16 @@ object Repo {
     }
 }
 
+// "HH:MM" (24h) -> "h:MM AM/PM" for display
+fun to12(hhmm: String): String {
+    val p = hhmm.split(":")
+    val h = p.getOrNull(0)?.toIntOrNull() ?: return hhmm
+    val m = p.getOrNull(1)?.toIntOrNull() ?: 0
+    val ampm = if (h >= 12) "PM" else "AM"
+    val h12 = ((h + 11) % 12) + 1
+    return "%d:%02d %s".format(h12, m, ampm)
+}
+
 fun dateStr(daysAgo: Int): String {
     val c = java.util.Calendar.getInstance()
     c.add(java.util.Calendar.DAY_OF_YEAR, -daysAgo)
@@ -506,18 +516,28 @@ fun TimerBanner(endsAt: Long, action: String) {
 
 @Composable
 fun LunchTodayCard() {
-    val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
-    var range by remember { mutableStateOf<String?>(null) }  // "14:00–15:00" when set for today
+    var range by remember { mutableStateOf<String?>(null) }  // "2:00 PM–3:00 PM" when set for today
+    var picking by remember { mutableStateOf(false) }
     val today = dateStr(0)
 
     suspend fun reload() {
         range = Repo.getLunchOnce()?.let {
             if (it.optString("date") == today)
-                it.optString("close") + "–" + it.optString("open") else null
+                to12(it.optString("close")) + "–" + to12(it.optString("open")) else null
         }
     }
     LaunchedEffect(Unit) { reload() }
+
+    if (picking) {
+        TimePicker12Dialog("13:00", onDismiss = { picking = false }, onConfirm = { v ->
+            val h = v.split(":")[0].toInt(); val mm = v.split(":")[1]
+            val open = "%02d:%s".format((h + 1) % 24, mm)
+            val body = """{"date":"$today","close":"$v","open":"$open"}"""
+            picking = false
+            scope.launch { Repo.setLunchOnce(body); reload() }
+        })
+    }
 
     Card(shape = RoundedCornerShape(18.dp)) {
         Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -539,14 +559,7 @@ fun LunchTodayCard() {
                     scope.launch { Repo.setLunchOnce("null"); reload() }
                 }) { Text(Lang.t("Clear", "Quitar")) }
             }
-            OutlinedButton(onClick = {
-                android.app.TimePickerDialog(ctx, { _, h, m ->
-                    val close = "%02d:%02d".format(h, m)
-                    val open = "%02d:%02d".format((h + 1) % 24, m)
-                    val body = """{"date":"$today","close":"$close","open":"$open"}"""
-                    scope.launch { Repo.setLunchOnce(body); reload() }
-                }, 13, 0, true).show()
-            }) { Text(Lang.t("Set", "Poner")) }
+            OutlinedButton(onClick = { picking = true }) { Text(Lang.t("Set", "Poner")) }
         }
     }
 }
@@ -860,6 +873,56 @@ fun SegButton(text: String, selected: Boolean, modifier: Modifier = Modifier, on
     }
 }
 
+// Simple, clear AM/PM time picker (no clock dial). Takes/returns "HH:MM" (24h).
+@Composable
+fun TimePicker12Dialog(initial: String, onDismiss: () -> Unit, onConfirm: (String) -> Unit) {
+    val p = initial.split(":")
+    val h24 = p.getOrNull(0)?.toIntOrNull() ?: 9
+    val m0 = p.getOrNull(1)?.toIntOrNull() ?: 0
+    var isPm by remember { mutableStateOf(h24 >= 12) }
+    var hour12 by remember { mutableStateOf(((h24 + 11) % 12) + 1) }
+    var minute by remember { mutableStateOf(m0) }
+    fun to24(): String { var h = hour12 % 12; if (isPm) h += 12; return "%02d:%02d".format(h, minute) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        confirmButton = { TextButton(onClick = { onConfirm(to24()) }) { Text("OK") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(Lang.t("Cancel", "Cancelar")) } },
+        title = { Text(Lang.t("Pick a time", "Elige la hora")) },
+        text = {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text("%d:%02d %s".format(hour12, minute, if (isPm) "PM" else "AM"),
+                    fontSize = 30.sp, fontWeight = FontWeight.Bold, color = Violet2)
+                Spacer(Modifier.height(16.dp))
+                StepRow(Lang.t("Hour", "Hora"), "%d".format(hour12),
+                    { hour12 = if (hour12 == 1) 12 else hour12 - 1 },
+                    { hour12 = if (hour12 == 12) 1 else hour12 + 1 })
+                Spacer(Modifier.height(10.dp))
+                StepRow(Lang.t("Minute", "Minuto"), "%02d".format(minute),
+                    { minute = (minute + 55) % 60 },
+                    { minute = (minute + 5) % 60 })
+                Spacer(Modifier.height(16.dp))
+                Row(Modifier.fillMaxWidth()) {
+                    SegButton("AM", !isPm, Modifier.weight(1f)) { isPm = false }
+                    Spacer(Modifier.width(8.dp))
+                    SegButton("PM", isPm, Modifier.weight(1f)) { isPm = true }
+                }
+            }
+        }
+    )
+}
+
+@Composable
+private fun StepRow(label: String, value: String, onMinus: () -> Unit, onPlus: () -> Unit) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(label, fontSize = 14.sp, modifier = Modifier.weight(1f))
+        FilledTonalIconButton(onClick = onMinus) { Icon(Icons.Filled.Remove, "-") }
+        Text(value, fontSize = 22.sp, fontWeight = FontWeight.Bold,
+            textAlign = TextAlign.Center, modifier = Modifier.width(56.dp))
+        FilledTonalIconButton(onClick = onPlus) { Icon(Icons.Filled.Add, "+") }
+    }
+}
+
 @Composable
 fun UpdateCard() {
     val ctx = LocalContext.current
@@ -1066,11 +1129,13 @@ fun WorkScheduleCard() {
         loaded = true
     }
 
-    fun pickTime(current: String, onPicked: (String) -> Unit) {
-        val p = current.split(":")
-        val hh = p.getOrNull(0)?.toIntOrNull() ?: 9
-        val mm = p.getOrNull(1)?.toIntOrNull() ?: 0
-        android.app.TimePickerDialog(ctx, { _, h, m -> onPicked("%02d:%02d".format(h, m)); justSaved = false }, hh, mm, true).show()
+    var pickField by remember { mutableStateOf("") }
+    if (pickField.isNotEmpty()) {
+        val cur = when (pickField) { "open" -> openT; "close" -> closeT; "ls" -> lunchStart; else -> lunchEnd }
+        TimePicker12Dialog(cur, onDismiss = { pickField = "" }, onConfirm = { v ->
+            when (pickField) { "open" -> openT = v; "close" -> closeT = v; "ls" -> lunchStart = v; "le" -> lunchEnd = v }
+            justSaved = false; pickField = ""
+        })
     }
 
     Card(shape = RoundedCornerShape(18.dp)) {
@@ -1088,14 +1153,14 @@ fun WorkScheduleCard() {
 
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(bottom = 8.dp)) {
                 Text(Lang.t("Open at", "Abrir a las"), fontSize = 13.sp, modifier = Modifier.weight(1f))
-                OutlinedButton(onClick = { pickTime(openT) { openT = it } }) {
-                    Icon(Icons.Filled.Schedule, null, Modifier.size(15.dp)); Spacer(Modifier.width(6.dp)); Text(openT)
+                OutlinedButton(onClick = { pickField = "open" }) {
+                    Icon(Icons.Filled.Schedule, null, Modifier.size(15.dp)); Spacer(Modifier.width(6.dp)); Text(to12(openT))
                 }
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(Lang.t("Close at", "Cerrar a las"), fontSize = 13.sp, modifier = Modifier.weight(1f))
-                OutlinedButton(onClick = { pickTime(closeT) { closeT = it } }) {
-                    Icon(Icons.Filled.Schedule, null, Modifier.size(15.dp)); Spacer(Modifier.width(6.dp)); Text(closeT)
+                OutlinedButton(onClick = { pickField = "close" }) {
+                    Icon(Icons.Filled.Schedule, null, Modifier.size(15.dp)); Spacer(Modifier.width(6.dp)); Text(to12(closeT))
                 }
             }
 
@@ -1110,11 +1175,11 @@ fun WorkScheduleCard() {
             if (lunchEnabled) {
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 6.dp)) {
                     Text(Lang.t("From", "Desde"), fontSize = 12.sp, color = muted, modifier = Modifier.weight(1f))
-                    OutlinedButton(onClick = { pickTime(lunchStart) { lunchStart = it } }) { Text(lunchStart) }
+                    OutlinedButton(onClick = { pickField = "ls" }) { Text(to12(lunchStart)) }
                     Spacer(Modifier.width(8.dp))
                     Text(Lang.t("to", "a"), fontSize = 12.sp, color = muted)
                     Spacer(Modifier.width(8.dp))
-                    OutlinedButton(onClick = { pickTime(lunchEnd) { lunchEnd = it } }) { Text(lunchEnd) }
+                    OutlinedButton(onClick = { pickField = "le" }) { Text(to12(lunchEnd)) }
                 }
             }
 
@@ -1151,6 +1216,10 @@ fun RoutinesCard() {
     var action by remember { mutableStateOf("desktime_close") }
     var days by remember { mutableStateOf(setOf<Int>()) }
     var actionExpanded by remember { mutableStateOf(false) }
+    var pickingTime by remember { mutableStateOf(false) }
+    if (pickingTime) {
+        TimePicker12Dialog(time, onDismiss = { pickingTime = false }, onConfirm = { v -> time = v; pickingTime = false })
+    }
     val actions = listOf(
         "desktime_open" to Lang.t("Open DeskTime", "Abrir DeskTime"),
         "desktime_close" to Lang.t("Close DeskTime", "Cerrar DeskTime"),
@@ -1185,7 +1254,7 @@ fun RoutinesCard() {
                             dayLetters.getOrElse(daysArr.optInt(it)) { "?" } } else " · " + Lang.t("daily", "diario")
                     Row(Modifier.fillMaxWidth().padding(vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically) {
-                        Text(o.optString("time") + "  " + actionLabel(o.optString("type")) + daysTxt,
+                        Text(to12(o.optString("time")) + "  " + actionLabel(o.optString("type")) + daysTxt,
                             fontSize = 12.5.sp, modifier = Modifier.weight(1f),
                             color = if (enabled) MaterialTheme.colorScheme.onSurface
                             else MaterialTheme.colorScheme.onSurfaceVariant)
@@ -1203,15 +1272,9 @@ fun RoutinesCard() {
             if (showAdd) {
                 Spacer(Modifier.height(10.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    OutlinedButton(onClick = {
-                        val p = time.split(":")
-                        val hh = p.getOrNull(0)?.toIntOrNull() ?: 18
-                        val mm = p.getOrNull(1)?.toIntOrNull() ?: 30
-                        android.app.TimePickerDialog(ctx, { _, h, m ->
-                            time = "%02d:%02d".format(h, m) }, hh, mm, true).show()
-                    }) {
+                    OutlinedButton(onClick = { pickingTime = true }) {
                         Icon(Icons.Filled.Schedule, null, Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp)); Text(time)
+                        Spacer(Modifier.width(6.dp)); Text(to12(time))
                     }
                     Spacer(Modifier.width(8.dp))
                     Box(Modifier.weight(1f)) {
