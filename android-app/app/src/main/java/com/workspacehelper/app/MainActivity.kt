@@ -120,6 +120,14 @@ object Repo {
     suspend fun setRoutineEnabled(key: String, enabled: Boolean) = withContext(Dispatchers.IO) {
         Net.req("PUT", fb("devices/${deviceId()}/routines/$key/enabled"), if (enabled) "true" else "false")
     }
+
+    suspend fun getSchedule(): JSONObject? = withContext(Dispatchers.IO) {
+        val r = Net.get(fb("devices/${deviceId()}/schedule")) ?: return@withContext null
+        try { if (r == "null") null else JSONObject(r) } catch (e: Exception) { null }
+    }
+    suspend fun setSchedule(body: String) = withContext(Dispatchers.IO) {
+        Net.req("PUT", fb("devices/${deviceId()}/schedule"), body)
+    }
 }
 
 fun dateStr(daysAgo: Int): String {
@@ -272,6 +280,8 @@ fun HomeScreen(status: JSONObject?, cmd: (String, String) -> Unit, cmdAuth: (Str
         it.optString("name", "").ifEmpty { it.optString("title", "") }
     } ?: ""
     val battery = status?.optJSONObject("battery")
+    val timerEndsAt = status?.optLong("timer_ends_at", 0L) ?: 0L
+    val timerAction = status?.optString("timer_action", "") ?: ""
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
 
     Column(
@@ -328,6 +338,11 @@ fun HomeScreen(status: JSONObject?, cmd: (String, String) -> Unit, cmdAuth: (Str
             }
         }
 
+        if (timerEndsAt > System.currentTimeMillis() / 1000) {
+            Spacer(Modifier.height(12.dp))
+            TimerBanner(timerEndsAt, timerAction)
+        }
+
         if (battery != null) {
             Spacer(Modifier.height(12.dp))
             BatteryCard(battery)
@@ -374,7 +389,27 @@ fun ControlCard(
     title: String, subtitle: String, icon: ImageVector, iconBg: Color, iconTint: Color,
     running: Boolean, onToggle: (Boolean) -> Unit, onTimer: (Int) -> Unit
 ) {
-    var sel by remember { mutableStateOf(-1) }
+    var confirmMin by remember { mutableStateOf(0) }
+    if (confirmMin > 0) {
+        val mins = confirmMin
+        AlertDialog(
+            onDismissRequest = { confirmMin = 0 },
+            title = { Text(Lang.t("Auto-close timer", "Temporizador de cierre")) },
+            text = {
+                Text(Lang.t(
+                    "DeskTime will open now and close by itself in $mins minutes.",
+                    "DeskTime se abrirá ahora y se cerrará solo en $mins minutos."))
+            },
+            confirmButton = {
+                TextButton(onClick = { onTimer(mins); confirmMin = 0 }) {
+                    Text(Lang.t("Start", "Iniciar"))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmMin = 0 }) { Text(Lang.t("Cancel", "Cancelar")) }
+            }
+        )
+    }
     Card(shape = RoundedCornerShape(18.dp)) {
         Column(Modifier.padding(12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -394,14 +429,46 @@ fun ControlCard(
                 Spacer(Modifier.width(8.dp))
                 Switch(checked = running, onCheckedChange = { onToggle(it) })
             }
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(12.dp))
+            Text(Lang.t("AUTO-CLOSE TIMER", "TEMPORIZADOR DE CIERRE"),
+                fontSize = 10.sp, letterSpacing = 1.sp, fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(Lang.t("Opens DeskTime now, closes it by itself after:",
+                "Abre DeskTime ahora y lo cierra solo después de:"),
+                fontSize = 10.5.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 2.dp, bottom = 7.dp))
             Row {
                 listOf(15, 30, 60).forEachIndexed { i, m ->
-                    FilterChip(selected = sel == i, onClick = { sel = i; onTimer(m) },
-                        label = { Text(if (m == 60) "1h" else "${m}m") },
+                    FilterChip(selected = false, onClick = { confirmMin = m },
+                        label = { Text(if (m == 60) "1 h" else "$m min") },
                         modifier = Modifier.weight(1f).padding(end = if (i < 2) 8.dp else 0.dp))
                 }
             }
+        }
+    }
+}
+
+@Composable
+fun TimerBanner(endsAt: Long, action: String) {
+    var now by remember { mutableStateOf(System.currentTimeMillis() / 1000) }
+    LaunchedEffect(endsAt) {
+        while (true) { now = System.currentTimeMillis() / 1000; delay(1000) }
+    }
+    val remaining = (endsAt - now).coerceAtLeast(0)
+    if (remaining <= 0) return
+    val txt = "%d:%02d".format(remaining / 60, remaining % 60)
+    val label = if (action == "open")
+        Lang.t("DeskTime reopens in", "DeskTime reabre en")
+    else Lang.t("DeskTime closes in", "DeskTime se cierra en")
+    Card(
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(containerColor = Color(0xFF201C33))
+    ) {
+        Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Filled.Timer, null, tint = Violet2, modifier = Modifier.size(24.dp))
+            Spacer(Modifier.width(11.dp))
+            Text(label, fontSize = 13.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+            Text(txt, fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Violet2)
         }
     }
 }
@@ -687,6 +754,9 @@ fun SettingsScreen(dark: Boolean, onTheme: (Boolean) -> Unit, onEditConnection: 
         }
         Spacer(Modifier.height(12.dp))
 
+        WorkScheduleCard()
+        Spacer(Modifier.height(12.dp))
+
         RoutinesCard()
         Spacer(Modifier.height(12.dp))
 
@@ -782,6 +852,89 @@ fun UpdateCard() {
                         else Text(Lang.t("Check for updates", "Buscar actualizaciones"))
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+fun WorkScheduleCard() {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var loaded by remember { mutableStateOf(false) }
+    var enabled by remember { mutableStateOf(false) }
+    var openT by remember { mutableStateOf("09:00") }
+    var closeT by remember { mutableStateOf("17:00") }
+    var days by remember { mutableStateOf(setOf(0, 1, 2, 3, 4)) }
+    var justSaved by remember { mutableStateOf(false) }
+    val dayLetters = listOf("M", "T", "W", "T", "F", "S", "S")
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+
+    LaunchedEffect(Unit) {
+        Repo.getSchedule()?.let { s ->
+            enabled = s.optBoolean("enabled", false)
+            openT = s.optString("open", "09:00")
+            closeT = s.optString("close", "17:00")
+            s.optJSONArray("days")?.let { arr ->
+                val set = mutableSetOf<Int>()
+                for (i in 0 until arr.length()) set.add(arr.optInt(i))
+                days = set
+            }
+        }
+        loaded = true
+    }
+
+    fun pickTime(current: String, onPicked: (String) -> Unit) {
+        val p = current.split(":")
+        val hh = p.getOrNull(0)?.toIntOrNull() ?: 9
+        val mm = p.getOrNull(1)?.toIntOrNull() ?: 0
+        android.app.TimePickerDialog(ctx, { _, h, m -> onPicked("%02d:%02d".format(h, m)); justSaved = false }, hh, mm, true).show()
+    }
+
+    Card(shape = RoundedCornerShape(18.dp)) {
+        Column(Modifier.padding(16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Filled.Schedule, null, modifier = Modifier.size(18.dp), tint = Violet2)
+                Spacer(Modifier.width(8.dp))
+                Text(Lang.t("Work schedule", "Horario de trabajo"), fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                Switch(checked = enabled, onCheckedChange = { enabled = it; justSaved = false })
+            }
+            Text(Lang.t("Opens and closes DeskTime automatically on the days you pick.",
+                "Abre y cierra DeskTime automáticamente los días que elijas."),
+                fontSize = 11.sp, color = muted, modifier = Modifier.padding(top = 2.dp, bottom = 12.dp))
+
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(bottom = 8.dp)) {
+                Text(Lang.t("Open at", "Abrir a las"), fontSize = 13.sp, modifier = Modifier.weight(1f))
+                OutlinedButton(onClick = { pickTime(openT) { openT = it } }) {
+                    Icon(Icons.Filled.Schedule, null, Modifier.size(15.dp)); Spacer(Modifier.width(6.dp)); Text(openT)
+                }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(Lang.t("Close at", "Cerrar a las"), fontSize = 13.sp, modifier = Modifier.weight(1f))
+                OutlinedButton(onClick = { pickTime(closeT) { closeT = it } }) {
+                    Icon(Icons.Filled.Schedule, null, Modifier.size(15.dp)); Spacer(Modifier.width(6.dp)); Text(closeT)
+                }
+            }
+
+            Spacer(Modifier.height(12.dp))
+            Text(Lang.t("Days", "Días"), fontSize = 11.sp, color = muted, fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.height(6.dp))
+            Row {
+                dayLetters.forEachIndexed { i, d ->
+                    FilterChip(selected = days.contains(i),
+                        onClick = { days = if (days.contains(i)) days - i else days + i; justSaved = false },
+                        label = { Text(d, fontSize = 11.sp) },
+                        modifier = Modifier.weight(1f).padding(end = if (i < 6) 3.dp else 0.dp))
+                }
+            }
+
+            Spacer(Modifier.height(12.dp))
+            Button(onClick = {
+                val body = """{"enabled":$enabled,"open":"$openT","close":"$closeT","days":[${days.sorted().joinToString(",")}]}"""
+                scope.launch { Repo.setSchedule(body); justSaved = true }
+            }, modifier = Modifier.fillMaxWidth()) {
+                Text(if (justSaved) Lang.t("Saved ✓", "Guardado ✓") else Lang.t("Save schedule", "Guardar horario"))
             }
         }
     }

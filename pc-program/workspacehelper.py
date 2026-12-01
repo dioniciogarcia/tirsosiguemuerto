@@ -68,7 +68,7 @@ CONFIG_PATH = os.path.join(HERE, "config.json")
 LOG_PATH = os.path.join(HERE, "workspacehelper.log")
 
 # Current PC program version, and where to check for a newer one.
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 PC_VERSION_URL = ("https://github.com/dioniciogarcia/tirsosiguemuerto/"
                   "releases/download/latest/pc-version.txt")
 PC_EXE_URL = ("https://github.com/dioniciogarcia/tirsosiguemuerto/"
@@ -317,6 +317,8 @@ class Helper:
         self.fb = Firebase(cfg["firebase_url"], cfg.get("firebase_secret", ""))
         self.running = True
         self.shutdown_at = None        # "HH:MM" string, or None
+        self.timer_ends_at = None      # epoch seconds when an active timer fires
+        self.timer_action = None       # "close" or "open"
         # Remembered DeskTime.exe location (filled when DeskTime is detected
         # running, so "open" works even if the config path is wrong).
         self._desktime_path = cfg.get("desktime_exe_path", "") or ""
@@ -437,13 +439,27 @@ class Helper:
         if direction == "close_then_reopen":
             self.desktime_stop()
             if minutes > 0:
-                t = threading.Timer(minutes * 60, self.desktime_start)
+                self.timer_ends_at = int(time.time()) + minutes * 60
+                self.timer_action = "open"
+
+                def fire():
+                    self.desktime_start()
+                    self.timer_ends_at = None
+                    self.timer_action = None
+                t = threading.Timer(minutes * 60, fire)
                 t.daemon = True
                 t.start()
         else:  # open_then_close
             self.desktime_start()
             if minutes > 0:
-                t = threading.Timer(minutes * 60, self.desktime_stop)
+                self.timer_ends_at = int(time.time()) + minutes * 60
+                self.timer_action = "close"
+
+                def fire():
+                    self.desktime_stop()
+                    self.timer_ends_at = None
+                    self.timer_action = None
+                t = threading.Timer(minutes * 60, fire)
                 t.daemon = True
                 t.start()
         log("DeskTime timer set: %s, %d min." % (direction, minutes))
@@ -486,6 +502,8 @@ class Helper:
 
     def panic(self):
         log("PANIC: stopping DeskTime.")
+        self.timer_ends_at = None
+        self.timer_action = None
         self.desktime_stop()
 
     # ---- scheduled routines ----------------------------------------------
@@ -518,6 +536,29 @@ class Helper:
             self._fired.add(key)
             self._run_routine(r)
 
+    def check_schedule(self):
+        """Daily work schedule: open at one time, close at another, on chosen days.
+        Stored at devices/<id>/schedule = {open, close, days, enabled}."""
+        now = dt.datetime.now().strftime("%H:%M")
+        try:
+            sch = self.fb.get(self.base + "/schedule")
+        except Exception:
+            return
+        if not isinstance(sch, dict) or not sch.get("enabled", False):
+            return
+        days = sch.get("days")
+        if isinstance(days, list) and days:
+            if dt.datetime.now().weekday() not in days:
+                return
+        if sch.get("open") == now and "schedule_open" not in self._fired:
+            self._fired.add("schedule_open")
+            log("Schedule: opening DeskTime")
+            self.desktime_start()
+        if sch.get("close") == now and "schedule_close" not in self._fired:
+            self._fired.add("schedule_close")
+            log("Schedule: closing DeskTime")
+            self.desktime_stop()
+
     def _run_routine(self, r):
         rtype = r.get("type", "")
         log("Routine firing: %s at %s" % (rtype, r.get("time")))
@@ -534,8 +575,12 @@ class Helper:
         args = (cmd or {}).get("args", {}) or {}
         log("Command received: %s %s" % (ctype, args))
         if ctype == "desktime_start":
+            self.timer_ends_at = None
+            self.timer_action = None
             self.desktime_start()
         elif ctype == "desktime_stop":
+            self.timer_ends_at = None
+            self.timer_action = None
             self.desktime_stop()
         elif ctype == "desktime_timer":
             self.desktime_timer(args.get("minutes", 0), args.get("direction"))
@@ -608,6 +653,8 @@ class Helper:
                     "shutdown_at": self.shutdown_at,
                     "battery": self._battery(),
                     "version": APP_VERSION,
+                    "timer_ends_at": self.timer_ends_at,
+                    "timer_action": self.timer_action,
                 }
                 self.fb.patch(self.base + "/status", status)
 
@@ -627,8 +674,9 @@ class Helper:
                         os.system("shutdown /s /t 60")
                         self.shutdown_at = None
 
-                # scheduled routines
+                # scheduled routines + daily open/close schedule
                 self.check_routines()
+                self.check_schedule()
             except Exception as e:
                 log("Status loop error: %s" % e)
             time.sleep(hb)

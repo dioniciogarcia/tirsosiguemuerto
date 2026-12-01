@@ -152,6 +152,10 @@ fun WatchScreen(prefs: SharedPreferences) {
         it.optString("name", "").ifEmpty { it.optString("title", "") }
     } ?: ""
     val battery = status?.optJSONObject("battery")
+    val timerEndsAt = status?.optLong("timer_ends_at", 0L) ?: 0L
+    var nowSec by remember { mutableStateOf(System.currentTimeMillis() / 1000) }
+    LaunchedEffect(Unit) { while (true) { nowSec = System.currentTimeMillis() / 1000; delay(1000) } }
+    val timerLeft = (timerEndsAt - nowSec).coerceAtLeast(0)
 
     Scaffold(
         timeText = { TimeText() },
@@ -238,6 +242,17 @@ fun WatchScreen(prefs: SharedPreferences) {
                             )
                         }
                     }
+                }
+            }
+
+            if (timerEndsAt > nowSec) {
+                item {
+                    Text(
+                        "⏱ " + t("closes in ", "cierra en ") +
+                            "%d:%02d".format(timerLeft / 60, timerLeft % 60),
+                        fontSize = 12.sp, color = Violet, fontWeight = FontWeight.Medium,
+                        modifier = Modifier.padding(bottom = 2.dp)
+                    )
                 }
             }
 
