@@ -19,6 +19,7 @@ import java.util.concurrent.TimeUnit
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -127,6 +128,20 @@ object Repo {
     }
     suspend fun setSchedule(body: String) = withContext(Dispatchers.IO) {
         Net.req("PUT", fb("devices/${deviceId()}/schedule"), body)
+    }
+    suspend fun getLunchOnce(): JSONObject? = withContext(Dispatchers.IO) {
+        val r = Net.get(fb("devices/${deviceId()}/lunch_once")) ?: return@withContext null
+        try { if (r == "null") null else JSONObject(r) } catch (e: Exception) { null }
+    }
+    suspend fun setLunchOnce(body: String) = withContext(Dispatchers.IO) {
+        Net.req("PUT", fb("devices/${deviceId()}/lunch_once"), body)  // "null" clears it
+    }
+    suspend fun getHolidaysOff(): org.json.JSONArray? = withContext(Dispatchers.IO) {
+        val r = Net.get(fb("devices/${deviceId()}/holidays_off")) ?: return@withContext null
+        try { if (r == "null") null else org.json.JSONArray(r) } catch (e: Exception) { null }
+    }
+    suspend fun setHolidaysOff(body: String) = withContext(Dispatchers.IO) {
+        Net.req("PUT", fb("devices/${deviceId()}/holidays_off"), body)
     }
 }
 
@@ -300,6 +315,25 @@ fun HomeScreen(status: JSONObject?, cmd: (String, String) -> Unit, cmdAuth: (Str
         }
         Spacer(Modifier.height(12.dp))
 
+        // Current DeskTime task, front and center
+        if (running && activeTask.isNotEmpty()) {
+            Row(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
+                    .background(Brush.horizontalGradient(listOf(Color(0xFF241F3D), Color(0xFF1C1B2E))))
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(Modifier.size(8.dp).clip(RoundedCornerShape(99.dp)).background(Green))
+                Spacer(Modifier.width(10.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(Lang.t("WORKING ON", "TRABAJANDO EN"), fontSize = 9.5.sp,
+                        letterSpacing = 1.2.sp, color = muted, fontWeight = FontWeight.SemiBold)
+                    Text(activeTask, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 2)
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+        }
+
         // hero status card (gradient)
         Column(
             Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp))
@@ -330,12 +364,6 @@ fun HomeScreen(status: JSONObject?, cmd: (String, String) -> Unit, cmdAuth: (Str
                 modifier = Modifier.fillMaxWidth().height(7.dp).clip(RoundedCornerShape(99.dp)),
                 color = Green, trackColor = MaterialTheme.colorScheme.surfaceVariant
             )
-            if (running && activeTask.isNotEmpty()) {
-                Spacer(Modifier.height(11.dp))
-                Text(Lang.t("ACTIVE TASK", "TAREA ACTIVA"), fontSize = 10.sp,
-                    letterSpacing = 1.2.sp, color = muted, fontWeight = FontWeight.SemiBold)
-                Text(activeTask, fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 2)
-            }
         }
 
         if (timerEndsAt > System.currentTimeMillis() / 1000) {
@@ -362,6 +390,9 @@ fun HomeScreen(status: JSONObject?, cmd: (String, String) -> Unit, cmdAuth: (Str
             },
             onTimer = { m -> cmd("desktime_timer", """{"minutes":$m,"direction":"open_then_close"}""") }
         )
+        Spacer(Modifier.height(11.dp))
+
+        LunchTodayCard()
         Spacer(Modifier.height(11.dp))
 
         ScreenshotButton()
@@ -469,6 +500,53 @@ fun TimerBanner(endsAt: Long, action: String) {
             Spacer(Modifier.width(11.dp))
             Text(label, fontSize = 13.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
             Text(txt, fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Violet2)
+        }
+    }
+}
+
+@Composable
+fun LunchTodayCard() {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var range by remember { mutableStateOf<String?>(null) }  // "14:00–15:00" when set for today
+    val today = dateStr(0)
+
+    suspend fun reload() {
+        range = Repo.getLunchOnce()?.let {
+            if (it.optString("date") == today)
+                it.optString("close") + "–" + it.optString("open") else null
+        }
+    }
+    LaunchedEffect(Unit) { reload() }
+
+    Card(shape = RoundedCornerShape(18.dp)) {
+        Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                Modifier.size(36.dp).clip(RoundedCornerShape(10.dp)).background(Color(0xFF2A2418)),
+                contentAlignment = Alignment.Center
+            ) { Icon(Icons.Filled.LunchDining, null, tint = Amber, modifier = Modifier.size(19.dp)) }
+            Spacer(Modifier.width(11.dp))
+            Column(Modifier.weight(1f)) {
+                Text(Lang.t("Lunch today", "Almuerzo hoy"), fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                Text(
+                    if (range != null) Lang.t("Closes $range", "Cierra $range")
+                    else Lang.t("Close now, reopen 1 h later", "Cierra y reabre 1 h después"),
+                    fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            if (range != null) {
+                TextButton(onClick = {
+                    scope.launch { Repo.setLunchOnce("null"); reload() }
+                }) { Text(Lang.t("Clear", "Quitar")) }
+            }
+            OutlinedButton(onClick = {
+                android.app.TimePickerDialog(ctx, { _, h, m ->
+                    val close = "%02d:%02d".format(h, m)
+                    val open = "%02d:%02d".format((h + 1) % 24, m)
+                    val body = """{"date":"$today","close":"$close","open":"$open"}"""
+                    scope.launch { Repo.setLunchOnce(body); reload() }
+                }, 13, 0, true).show()
+            }) { Text(Lang.t("Set", "Poner")) }
         }
     }
 }
@@ -682,6 +760,7 @@ fun SettingsScreen(dark: Boolean, onTheme: (Boolean) -> Unit, onEditConnection: 
     val ctx = LocalContext.current
     var fp by remember { mutableStateOf(Repo.prefs.getBoolean("fp", true)) }
     var notif by remember { mutableStateOf(Repo.prefs.getBoolean("notif_enabled", false)) }
+    var dstAlerts by remember { mutableStateOf(Repo.prefs.getBoolean("dst_alerts", false)) }
     val permLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(18.dp)) {
@@ -738,7 +817,7 @@ fun SettingsScreen(dark: Boolean, onTheme: (Boolean) -> Unit, onEditConnection: 
             fp = it; Repo.prefs.edit().putBoolean("fp", it).apply()
         }
         Spacer(Modifier.height(12.dp))
-        ToggleCard(Lang.t("PC offline alerts", "Alertas de PC desconectada"), Lang.t("Notify when the PC goes offline", "Avisar cuando la PC se desconecte"), notif) {
+        ToggleCard(Lang.t("PC alerts", "Alertas de la PC"), Lang.t("Offline, battery and charging alerts", "Desconexión, batería y carga"), notif) {
             notif = it; Repo.prefs.edit().putBoolean("notif_enabled", it).apply()
             try {
                 if (it) {
@@ -753,8 +832,16 @@ fun SettingsScreen(dark: Boolean, onTheme: (Boolean) -> Unit, onEditConnection: 
             } catch (e: Exception) { /* never crash the toggle */ }
         }
         Spacer(Modifier.height(12.dp))
+        ToggleCard(Lang.t("US daylight-saving alerts", "Alerta de cambio de hora (EE.UU.)"),
+            Lang.t("Remind me when US clocks change", "Avísame cuando EE.UU. cambie la hora"), dstAlerts) {
+            dstAlerts = it; Repo.prefs.edit().putBoolean("dst_alerts", it).apply()
+        }
+        Spacer(Modifier.height(12.dp))
 
         WorkScheduleCard()
+        Spacer(Modifier.height(12.dp))
+
+        HolidaysCard()
         Spacer(Modifier.height(12.dp))
 
         RoutinesCard()
@@ -857,6 +944,95 @@ fun UpdateCard() {
     }
 }
 
+// Compute US federal holidays for a year as (date "yyyy-MM-dd", name).
+fun usHolidays(year: Int): List<Pair<String, String>> {
+    val cal = java.util.Calendar.getInstance()
+    val fmt = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US)
+    fun fixed(month: Int, day: Int): String {
+        cal.clear(); cal.set(year, month, day); return fmt.format(cal.time)
+    }
+    fun nth(month: Int, dow: Int, n: Int): String {
+        cal.clear(); cal.set(year, month, 1)
+        while (cal.get(java.util.Calendar.DAY_OF_WEEK) != dow) cal.add(java.util.Calendar.DAY_OF_MONTH, 1)
+        cal.add(java.util.Calendar.DAY_OF_MONTH, (n - 1) * 7)
+        return fmt.format(cal.time)
+    }
+    fun last(month: Int, dow: Int): String {
+        cal.clear(); cal.set(year, month + 1, 1); cal.add(java.util.Calendar.DAY_OF_MONTH, -1)
+        while (cal.get(java.util.Calendar.DAY_OF_WEEK) != dow) cal.add(java.util.Calendar.DAY_OF_MONTH, -1)
+        return fmt.format(cal.time)
+    }
+    val MON = java.util.Calendar.MONDAY; val THU = java.util.Calendar.THURSDAY
+    return listOf(
+        fixed(0, 1) to "New Year's Day",
+        nth(0, MON, 3) to "MLK Day",
+        nth(1, MON, 3) to "Presidents' Day",
+        last(4, MON) to "Memorial Day",
+        fixed(5, 19) to "Juneteenth",
+        fixed(6, 4) to "Independence Day",
+        nth(8, MON, 1) to "Labor Day",
+        nth(9, MON, 2) to "Columbus Day",
+        fixed(10, 11) to "Veterans Day",
+        nth(10, THU, 4) to "Thanksgiving",
+        fixed(11, 25) to "Christmas"
+    )
+}
+
+@Composable
+fun HolidaysCard() {
+    val scope = rememberCoroutineScope()
+    var off by remember { mutableStateOf(setOf<String>()) }
+    val today = dateStr(0)
+    val year = today.substring(0, 4).toInt()
+    // this year's remaining holidays + next year's
+    val list = (usHolidays(year) + usHolidays(year + 1)).filter { it.first >= today }.take(13)
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+
+    LaunchedEffect(Unit) {
+        Repo.getHolidaysOff()?.let { arr ->
+            val s = mutableSetOf<String>()
+            for (i in 0 until arr.length()) s.add(arr.optString(i))
+            off = s
+        }
+    }
+    fun persist(newSet: Set<String>) {
+        off = newSet
+        val body = "[" + newSet.sorted().joinToString(",") { "\"$it\"" } + "]"
+        scope.launch { Repo.setHolidaysOff(body) }
+    }
+
+    Card(shape = RoundedCornerShape(18.dp)) {
+        Column(Modifier.padding(16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Filled.EventAvailable, null, modifier = Modifier.size(18.dp), tint = Green)
+                Spacer(Modifier.width(8.dp))
+                Text(Lang.t("Days off (US holidays)", "Días libres (feriados EE.UU.)"),
+                    fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            }
+            Text(Lang.t("Check a day you're taking off — DeskTime won't open and you'll get a reminder.",
+                "Marca un día que tomarás libre — DeskTime no abrirá y te recordaré."),
+                fontSize = 11.sp, color = muted, modifier = Modifier.padding(top = 2.dp, bottom = 8.dp))
+            list.forEach { (date, name) ->
+                val checked = off.contains(date)
+                Row(
+                    Modifier.fillMaxWidth().clickable {
+                        persist(if (checked) off - date else off + date)
+                    }.padding(vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Checkbox(checked = checked, onCheckedChange = { persist(if (checked) off - date else off + date) })
+                    Spacer(Modifier.width(4.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(name, fontSize = 13.sp,
+                            fontWeight = if (checked) FontWeight.SemiBold else FontWeight.Normal)
+                        Text(date, fontSize = 10.5.sp, color = muted)
+                    }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 fun WorkScheduleCard() {
     val ctx = LocalContext.current
@@ -866,6 +1042,9 @@ fun WorkScheduleCard() {
     var openT by remember { mutableStateOf("09:00") }
     var closeT by remember { mutableStateOf("17:00") }
     var days by remember { mutableStateOf(setOf(0, 1, 2, 3, 4)) }
+    var lunchEnabled by remember { mutableStateOf(false) }
+    var lunchStart by remember { mutableStateOf("12:00") }
+    var lunchEnd by remember { mutableStateOf("13:00") }
     var justSaved by remember { mutableStateOf(false) }
     val dayLetters = listOf("M", "T", "W", "T", "F", "S", "S")
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
@@ -875,6 +1054,9 @@ fun WorkScheduleCard() {
             enabled = s.optBoolean("enabled", false)
             openT = s.optString("open", "09:00")
             closeT = s.optString("close", "17:00")
+            lunchEnabled = s.optBoolean("lunch_enabled", false)
+            lunchStart = s.optString("lunch_start", "12:00")
+            lunchEnd = s.optString("lunch_end", "13:00")
             s.optJSONArray("days")?.let { arr ->
                 val set = mutableSetOf<Int>()
                 for (i in 0 until arr.length()) set.add(arr.optInt(i))
@@ -917,6 +1099,25 @@ fun WorkScheduleCard() {
                 }
             }
 
+            Spacer(Modifier.height(14.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Filled.LunchDining, null, modifier = Modifier.size(16.dp), tint = Amber)
+                Spacer(Modifier.width(6.dp))
+                Text(Lang.t("Lunch break", "Pausa de almuerzo"), fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                Switch(checked = lunchEnabled, onCheckedChange = { lunchEnabled = it; justSaved = false })
+            }
+            if (lunchEnabled) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 6.dp)) {
+                    Text(Lang.t("From", "Desde"), fontSize = 12.sp, color = muted, modifier = Modifier.weight(1f))
+                    OutlinedButton(onClick = { pickTime(lunchStart) { lunchStart = it } }) { Text(lunchStart) }
+                    Spacer(Modifier.width(8.dp))
+                    Text(Lang.t("to", "a"), fontSize = 12.sp, color = muted)
+                    Spacer(Modifier.width(8.dp))
+                    OutlinedButton(onClick = { pickTime(lunchEnd) { lunchEnd = it } }) { Text(lunchEnd) }
+                }
+            }
+
             Spacer(Modifier.height(12.dp))
             Text(Lang.t("Days", "Días"), fontSize = 11.sp, color = muted, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.height(6.dp))
@@ -931,7 +1132,7 @@ fun WorkScheduleCard() {
 
             Spacer(Modifier.height(12.dp))
             Button(onClick = {
-                val body = """{"enabled":$enabled,"open":"$openT","close":"$closeT","days":[${days.sorted().joinToString(",")}]}"""
+                val body = """{"enabled":$enabled,"open":"$openT","close":"$closeT","lunch_enabled":$lunchEnabled,"lunch_start":"$lunchStart","lunch_end":"$lunchEnd","days":[${days.sorted().joinToString(",")}]}"""
                 scope.launch { Repo.setSchedule(body); justSaved = true }
             }, modifier = Modifier.fillMaxWidth()) {
                 Text(if (justSaved) Lang.t("Saved ✓", "Guardado ✓") else Lang.t("Save schedule", "Guardar horario"))

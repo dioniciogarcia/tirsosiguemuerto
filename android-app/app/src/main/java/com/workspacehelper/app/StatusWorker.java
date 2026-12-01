@@ -40,10 +40,12 @@ public class StatusWorker extends Worker {
 
         boolean last = pr.getBoolean("last_online", true);
         if (last && !online) {
-            Notif.offline(ctx);
+            Notif.battery(ctx, "PC went offline");
+        } else if (!last && online) {
+            Notif.battery(ctx, "PC is back online");
         }
 
-        // PC battery alerts: stopped charging, and dropped below threshold.
+        // PC battery / charging alerts.
         if (st != null && online) {
             JSONObject batt = st.optJSONObject("battery");
             if (batt != null) {
@@ -54,7 +56,9 @@ public class StatusWorker extends Worker {
                 boolean lastLow = pr.getBoolean("last_batt_low", false);
 
                 if (lastCharging && !charging) {
-                    Notif.battery(ctx, "Your PC was unplugged (" + pct + "%)");
+                    Notif.battery(ctx, "PC unplugged - on battery (" + pct + "%)");
+                } else if (!lastCharging && charging) {
+                    Notif.battery(ctx, "PC is charging (" + pct + "%)");
                 }
                 boolean low = !charging && pct <= threshold;
                 if (low && !lastLow) {
@@ -67,7 +71,38 @@ public class StatusWorker extends Worker {
             }
         }
 
+        // US daylight-saving reminder (for schedules that follow US time).
+        if (pr.getBoolean("dst_alerts", false)) {
+            String dstMsg = dstMessageForToday();
+            if (dstMsg != null && !pr.getString("dst_last", "").equals(dstMsg)) {
+                Notif.battery(ctx, dstMsg);
+                pr.edit().putString("dst_last", dstMsg).apply();
+            }
+        }
+
         pr.edit().putBoolean("last_online", online).apply();
         return Result.success();
+    }
+
+    // Returns a message if today is a US DST transition (2nd Sun Mar / 1st Sun Nov).
+    private static String dstMessageForToday() {
+        java.util.Calendar c = java.util.Calendar.getInstance();
+        int y = c.get(java.util.Calendar.YEAR);
+        String today = new java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(c.getTime());
+        String spring = nthSunday(y, java.util.Calendar.MARCH, 2);
+        String fall = nthSunday(y, java.util.Calendar.NOVEMBER, 1);
+        if (today.equals(spring)) return "US clocks sprang forward today - check your schedule";
+        if (today.equals(fall)) return "US clocks fell back today - check your schedule";
+        return null;
+    }
+
+    private static String nthSunday(int year, int month, int n) {
+        java.util.Calendar c = java.util.Calendar.getInstance();
+        c.clear();
+        c.set(year, month, 1);
+        while (c.get(java.util.Calendar.DAY_OF_WEEK) != java.util.Calendar.SUNDAY)
+            c.add(java.util.Calendar.DAY_OF_MONTH, 1);
+        c.add(java.util.Calendar.DAY_OF_MONTH, (n - 1) * 7);
+        return new java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(c.getTime());
     }
 }

@@ -68,7 +68,7 @@ CONFIG_PATH = os.path.join(HERE, "config.json")
 LOG_PATH = os.path.join(HERE, "workspacehelper.log")
 
 # Current PC program version, and where to check for a newer one.
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 PC_VERSION_URL = ("https://github.com/dioniciogarcia/tirsosiguemuerto/"
                   "releases/download/latest/pc-version.txt")
 PC_EXE_URL = ("https://github.com/dioniciogarcia/tirsosiguemuerto/"
@@ -536,21 +536,63 @@ class Helper:
             self._fired.add(key)
             self._run_routine(r)
 
-    def check_schedule(self):
-        """Daily work schedule: open at one time, close at another, on chosen days.
-        Stored at devices/<id>/schedule = {open, close, days, enabled}."""
-        now = dt.datetime.now().strftime("%H:%M")
+    def _cache_write(self, name, obj):
         try:
-            sch = self.fb.get(self.base + "/schedule")
+            with open(os.path.join(HERE, name), "w", encoding="utf-8") as f:
+                json.dump(obj, f)
         except Exception:
-            return
+            pass
+
+    def _cache_read(self, name):
+        try:
+            with open(os.path.join(HERE, name), encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return None
+
+    def _read_node(self, subpath, cachefile):
+        """Read a node from Firebase; on a network error fall back to the last
+        copy saved on disk, so a brief outage never loses it."""
+        try:
+            v = self.fb.get(self.base + "/" + subpath)
+        except Exception:
+            return self._cache_read(cachefile)
+        if v is not None:
+            self._cache_write(cachefile, v)
+        return v
+
+    def check_schedule(self):
+        """Daily work schedule with lunch, a one-off lunch for today, and
+        US-holiday days off. Stored at devices/<id>/schedule."""
+        now_dt = dt.datetime.now()
+        now = now_dt.strftime("%H:%M")
+        today = now_dt.strftime("%Y-%m-%d")
+        weekday = now_dt.weekday()
+
+        # One-off lunch for today (works even if the weekly schedule is off)
+        lo = self._read_node("lunch_once", "lunch_once.json")
+        if isinstance(lo, dict) and lo.get("date") == today:
+            if lo.get("close") == now and "lunch_once_close" not in self._fired:
+                self._fired.add("lunch_once_close")
+                log("Lunch (today): closing DeskTime")
+                self.desktime_stop()
+            if lo.get("open") == now and "lunch_once_open" not in self._fired:
+                self._fired.add("lunch_once_open")
+                log("Lunch (today): reopening DeskTime")
+                self.desktime_start()
+
+        sch = self._read_node("schedule", "schedule.json")
         if not isinstance(sch, dict) or not sch.get("enabled", False):
             return
         days = sch.get("days")
-        if isinstance(days, list) and days:
-            if dt.datetime.now().weekday() not in days:
-                return
-        if sch.get("open") == now and "schedule_open" not in self._fired:
+        if isinstance(days, list) and days and weekday not in days:
+            return
+
+        # A checked US holiday (lieu day) means: don't auto-open today.
+        holidays = self._read_node("holidays_off", "holidays.json") or []
+        off_today = isinstance(holidays, list) and today in holidays
+
+        if not off_today and sch.get("open") == now and "schedule_open" not in self._fired:
             self._fired.add("schedule_open")
             log("Schedule: opening DeskTime")
             self.desktime_start()
@@ -558,6 +600,17 @@ class Helper:
             self._fired.add("schedule_close")
             log("Schedule: closing DeskTime")
             self.desktime_stop()
+
+        # Recurring lunch break
+        if sch.get("lunch_enabled", False) and not off_today:
+            if sch.get("lunch_start") == now and "lunch_close" not in self._fired:
+                self._fired.add("lunch_close")
+                log("Lunch: closing DeskTime")
+                self.desktime_stop()
+            if sch.get("lunch_end") == now and "lunch_open" not in self._fired:
+                self._fired.add("lunch_open")
+                log("Lunch: reopening DeskTime")
+                self.desktime_start()
 
     def _run_routine(self, r):
         rtype = r.get("type", "")
