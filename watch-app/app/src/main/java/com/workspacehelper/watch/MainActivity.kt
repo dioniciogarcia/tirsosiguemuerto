@@ -247,9 +247,12 @@ fun WatchScreen(prefs: SharedPreferences) {
 
             if (timerEndsAt > nowSec) {
                 item {
+                    val leftTxt = if (timerLeft >= 3600)
+                        "%d:%02d:%02d".format(timerLeft / 3600, (timerLeft % 3600) / 60, timerLeft % 60)
+                    else "%d:%02d".format(timerLeft / 60, timerLeft % 60)
+                    val reopen = status?.optString("timer_action") == "open"
                     Text(
-                        "⏱ " + t("closes in ", "cierra en ") +
-                            "%d:%02d".format(timerLeft / 60, timerLeft % 60),
+                        "⏱ " + (if (reopen) t("reopens in ", "reabre en ") else t("closes in ", "cierra en ")) + leftTxt,
                         fontSize = 12.sp, color = Violet, fontWeight = FontWeight.Medium,
                         modifier = Modifier.padding(bottom = 2.dp)
                     )

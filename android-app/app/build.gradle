@@ -11,8 +11,8 @@ android {
         applicationId "com.workspacehelper.app.preview"
         minSdk 24
         targetSdk 34
-        versionCode 115
-        versionName "2.9.1"
+        versionCode 116
+        versionName "2.10.0"
         vectorDrawables { useSupportLibrary true }
     }
 

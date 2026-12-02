@@ -51,22 +51,27 @@ public class StatusWorker extends Worker {
             if (batt != null) {
                 boolean charging = batt.optBoolean("charging", true);
                 int pct = batt.optInt("percent", 100);
-                int threshold = pr.getInt("batt_threshold", 20);
                 boolean lastCharging = pr.getBoolean("last_charging", charging);
-                boolean lastLow = pr.getBoolean("last_batt_low", false);
+                int lastPct = pr.getInt("last_batt_pct", pct);
 
                 if (lastCharging && !charging) {
                     Notif.battery(ctx, "PC unplugged - on battery (" + pct + "%)");
                 } else if (!lastCharging && charging) {
                     Notif.battery(ctx, "PC is charging (" + pct + "%)");
                 }
-                boolean low = !charging && pct <= threshold;
-                if (low && !lastLow) {
-                    Notif.battery(ctx, "PC battery low: " + pct + "%");
+                // Milestone alerts while on battery: crossing below 50 / 30 / 20.
+                if (!charging) {
+                    int[] marks = {50, 30, 20};
+                    for (int mk : marks) {
+                        if (lastPct > mk && pct <= mk) {
+                            Notif.battery(ctx, "PC battery at " + pct + "%");
+                            break;
+                        }
+                    }
                 }
                 pr.edit()
                         .putBoolean("last_charging", charging)
-                        .putBoolean("last_batt_low", low)
+                        .putInt("last_batt_pct", pct)
                         .apply();
             }
         }
