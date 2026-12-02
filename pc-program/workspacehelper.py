@@ -68,7 +68,7 @@ CONFIG_PATH = os.path.join(HERE, "config.json")
 LOG_PATH = os.path.join(HERE, "workspacehelper.log")
 
 # Current PC program version, and where to check for a newer one.
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.4.0"
 PC_VERSION_URL = ("https://github.com/dioniciogarcia/tirsosiguemuerto/"
                   "releases/download/latest/pc-version.txt")
 PC_EXE_URL = ("https://github.com/dioniciogarcia/tirsosiguemuerto/"
@@ -319,6 +319,8 @@ class Helper:
         self.shutdown_at = None        # "HH:MM" string, or None
         self.timer_ends_at = None      # epoch seconds when an active timer fires
         self.timer_action = None       # "close" or "open"
+        self.pending_close_ts = None   # epoch of a pending shift-end close (today)
+        self._timer_obj = None         # the active threading.Timer, so it can be cancelled
         # Remembered DeskTime.exe location (filled when DeskTime is detected
         # running, so "open" works even if the config path is wrong).
         self._desktime_path = cfg.get("desktime_exe_path", "") or ""
@@ -436,6 +438,7 @@ class Helper:
         """Open-now-close-later, or close-now-reopen-later."""
         direction = direction or self.cfg["timer_default_direction"]
         minutes = int(minutes or 0)
+        self._cancel_timer()
         if direction == "close_then_reopen":
             self.desktime_stop()
             if minutes > 0:
@@ -446,9 +449,9 @@ class Helper:
                     self.desktime_start()
                     self.timer_ends_at = None
                     self.timer_action = None
-                t = threading.Timer(minutes * 60, fire)
-                t.daemon = True
-                t.start()
+                self._timer_obj = threading.Timer(minutes * 60, fire)
+                self._timer_obj.daemon = True
+                self._timer_obj.start()
         else:  # open_then_close
             self.desktime_start()
             if minutes > 0:
@@ -459,9 +462,9 @@ class Helper:
                     self.desktime_stop()
                     self.timer_ends_at = None
                     self.timer_action = None
-                t = threading.Timer(minutes * 60, fire)
-                t.daemon = True
-                t.start()
+                self._timer_obj = threading.Timer(minutes * 60, fire)
+                self._timer_obj.daemon = True
+                self._timer_obj.start()
         log("DeskTime timer set: %s, %d min." % (direction, minutes))
 
     def take_screenshot(self):
@@ -502,8 +505,7 @@ class Helper:
 
     def panic(self):
         log("PANIC: stopping DeskTime.")
-        self.timer_ends_at = None
-        self.timer_action = None
+        self._cancel_timer()
         self.desktime_stop()
 
     # ---- scheduled routines ----------------------------------------------
@@ -535,6 +537,24 @@ class Helper:
                 continue
             self._fired.add(key)
             self._run_routine(r)
+
+    def _epoch_today(self, hhmm):
+        try:
+            h, m = str(hhmm).split(":")
+            t = dt.datetime.now().replace(hour=int(h), minute=int(m), second=0, microsecond=0)
+            return int(t.timestamp())
+        except Exception:
+            return None
+
+    def _cancel_timer(self):
+        if self._timer_obj is not None:
+            try:
+                self._timer_obj.cancel()
+            except Exception:
+                pass
+            self._timer_obj = None
+        self.timer_ends_at = None
+        self.timer_action = None
 
     def _cache_write(self, name, obj):
         try:
@@ -601,16 +621,40 @@ class Helper:
             log("Schedule: closing DeskTime")
             self.desktime_stop()
 
-        # Recurring lunch break
+        # Recurring lunch break (sets a visible reopen countdown while closed)
         if sch.get("lunch_enabled", False) and not off_today:
             if sch.get("lunch_start") == now and "lunch_close" not in self._fired:
                 self._fired.add("lunch_close")
                 log("Lunch: closing DeskTime")
                 self.desktime_stop()
+                end = self._epoch_today(sch.get("lunch_end", ""))
+                if end:
+                    self.timer_ends_at = end
+                    self.timer_action = "open"
             if sch.get("lunch_end") == now and "lunch_open" not in self._fired:
                 self._fired.add("lunch_open")
                 log("Lunch: reopening DeskTime")
+                self.timer_ends_at = None
+                self.timer_action = None
                 self.desktime_start()
+
+    def check_close_today(self):
+        """One-off 'close at end of shift' for today, stored at
+        devices/<id>/close_today = {date, time}. Also exposes a countdown."""
+        now_dt = dt.datetime.now()
+        now = now_dt.strftime("%H:%M")
+        today = now_dt.strftime("%Y-%m-%d")
+        ct = self._read_node("close_today", "close_today.json")
+        self.pending_close_ts = None
+        if not isinstance(ct, dict) or ct.get("date") != today:
+            return
+        ts = self._epoch_today(ct.get("time", ""))
+        if ts and ts > int(time.time()):
+            self.pending_close_ts = ts
+        if ct.get("time") == now and "close_today" not in self._fired:
+            self._fired.add("close_today")
+            log("Shift end: closing DeskTime")
+            self.desktime_stop()
 
     def _run_routine(self, r):
         rtype = r.get("type", "")
@@ -628,12 +672,10 @@ class Helper:
         args = (cmd or {}).get("args", {}) or {}
         log("Command received: %s %s" % (ctype, args))
         if ctype == "desktime_start":
-            self.timer_ends_at = None
-            self.timer_action = None
+            self._cancel_timer()
             self.desktime_start()
         elif ctype == "desktime_stop":
-            self.timer_ends_at = None
-            self.timer_action = None
+            self._cancel_timer()
             self.desktime_stop()
         elif ctype == "desktime_timer":
             self.desktime_timer(args.get("minutes", 0), args.get("direction"))
@@ -706,8 +748,9 @@ class Helper:
                     "shutdown_at": self.shutdown_at,
                     "battery": self._battery(),
                     "version": APP_VERSION,
-                    "timer_ends_at": self.timer_ends_at,
-                    "timer_action": self.timer_action,
+                    "timer_ends_at": self.timer_ends_at or self.pending_close_ts,
+                    "timer_action": (self.timer_action if self.timer_ends_at
+                                     else ("close" if self.pending_close_ts else None)),
                 }
                 self.fb.patch(self.base + "/status", status)
 
@@ -730,6 +773,7 @@ class Helper:
                 # scheduled routines + daily open/close schedule
                 self.check_routines()
                 self.check_schedule()
+                self.check_close_today()
             except Exception as e:
                 log("Status loop error: %s" % e)
             time.sleep(hb)
