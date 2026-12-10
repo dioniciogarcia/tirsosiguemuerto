@@ -68,7 +68,7 @@ CONFIG_PATH = os.path.join(HERE, "config.json")
 LOG_PATH = os.path.join(HERE, "workspacehelper.log")
 
 # Current PC program version, and where to check for a newer one.
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.4.1"
 PC_VERSION_URL = ("https://github.com/dioniciogarcia/tirsosiguemuerto/"
                   "releases/download/latest/pc-version.txt")
 PC_EXE_URL = ("https://github.com/dioniciogarcia/tirsosiguemuerto/"
@@ -247,6 +247,10 @@ def fetch_desktime(api_key, date=None):
     authenticates with the apiKey as a query parameter. Pass date ("Y-m-d")
     for a past day; omit for today.
     """
+    # No API key (or still the placeholder): skip quietly. Control features
+    # (open/close, schedule, screenshots, battery) don't need it.
+    if not api_key or str(api_key).upper().startswith("PASTE"):
+        return None
     base = "https://desktime.com/api/v2/json"
     params = {"apiKey": api_key}
     if date:
@@ -696,7 +700,7 @@ class Helper:
         """Fetch a past day's DeskTime data and store it under history/<date>."""
         if not date:
             return
-        data = fetch_desktime(self.cfg["desktime_api_key"], date)
+        data = fetch_desktime(self.cfg.get("desktime_api_key", ""), date)
         if data is not None:
             try:
                 self.fb.put(self.base + "/history/" + date, data)
@@ -756,7 +760,7 @@ class Helper:
 
                 now = time.time()
                 if now - last_hours >= hours_every:
-                    data = fetch_desktime(self.cfg["desktime_api_key"])
+                    data = fetch_desktime(self.cfg.get("desktime_api_key", ""))
                     if data is not None:
                         self.fb.put(self.base + "/status/hours", data)
                         self.last_hours_data = data
