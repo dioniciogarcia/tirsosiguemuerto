@@ -874,33 +874,120 @@ fun ScreenshotButton() {
     if (show && b64 != null) ScreenshotViewer(b64!!) { show = false }
 }
 
+private fun shotFileName(): String =
+    "WorkspaceHelper_" + java.text.SimpleDateFormat("yyyy-MM-dd_HH-mm-ss", java.util.Locale.US)
+        .format(java.util.Date()) + ".jpg"
+
+// Share the screenshot (original JPEG bytes) to any app via the Android share sheet.
+fun shareScreenshot(ctx: Context, bytes: ByteArray) {
+    try {
+        val dir = java.io.File(ctx.cacheDir, "shared").apply { mkdirs() }
+        dir.listFiles()?.forEach { it.delete() }            // keep the cache small
+        val f = java.io.File(dir, shotFileName())
+        f.writeBytes(bytes)
+        val uri = androidx.core.content.FileProvider.getUriForFile(
+            ctx, BuildConfig.APPLICATION_ID + ".fileprovider", f)
+        val send = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+            type = "image/jpeg"
+            putExtra(android.content.Intent.EXTRA_STREAM, uri)
+            clipData = android.content.ClipData.newRawUri("screenshot", uri)
+            addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        ctx.startActivity(android.content.Intent.createChooser(send, Lang.t("Share screenshot", "Compartir captura"))
+            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
+    } catch (e: Exception) {
+        android.widget.Toast.makeText(ctx, Lang.t("Could not share", "No se pudo compartir"),
+            android.widget.Toast.LENGTH_SHORT).show()
+    }
+}
+
+// Save the screenshot to the phone's Gallery (Pictures/WorkspaceHelper).
+fun saveScreenshot(ctx: Context, bytes: ByteArray): Boolean {
+    val name = shotFileName()
+    return try {
+        if (android.os.Build.VERSION.SDK_INT >= 29) {
+            val values = android.content.ContentValues().apply {
+                put(android.provider.MediaStore.Images.Media.DISPLAY_NAME, name)
+                put(android.provider.MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                put(android.provider.MediaStore.Images.Media.RELATIVE_PATH,
+                    android.os.Environment.DIRECTORY_PICTURES + "/WorkspaceHelper")
+                put(android.provider.MediaStore.Images.Media.IS_PENDING, 1)
+            }
+            val resolver = ctx.contentResolver
+            val uri = resolver.insert(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                ?: return false
+            resolver.openOutputStream(uri)?.use { it.write(bytes) } ?: return false
+            values.clear()
+            values.put(android.provider.MediaStore.Images.Media.IS_PENDING, 0)
+            resolver.update(uri, values, null, null)
+        } else {
+            // Older Android: app's own Pictures folder (no storage permission needed).
+            val dir = ctx.getExternalFilesDir(android.os.Environment.DIRECTORY_PICTURES) ?: return false
+            val f = java.io.File(dir, name); f.writeBytes(bytes)
+            android.media.MediaScannerConnection.scanFile(ctx, arrayOf(f.absolutePath), arrayOf("image/jpeg"), null)
+        }
+        true
+    } catch (e: Exception) { false }
+}
+
 @Composable
 fun ScreenshotViewer(b64: String, onClose: () -> Unit) {
-    val bmp = remember(b64) {
-        try { val bytes = Base64.decode(b64, Base64.DEFAULT); BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }
-        catch (e: Exception) { null }
+    val ctx = LocalContext.current
+    val bytes = remember(b64) { try { Base64.decode(b64, Base64.DEFAULT) } catch (e: Exception) { null } }
+    val bmp = remember(bytes) {
+        try { bytes?.let { BitmapFactory.decodeByteArray(it, 0, it.size) } } catch (e: Exception) { null }
     }
     Dialog(onDismissRequest = onClose) {
-        Box(Modifier.fillMaxWidth().background(Color.Black, RoundedCornerShape(16.dp)).padding(8.dp)) {
+        Column(Modifier.fillMaxWidth().background(Color.Black, RoundedCornerShape(16.dp)).padding(8.dp)) {
             if (bmp != null) {
                 var scale by remember { mutableStateOf(1f) }
                 var ox by remember { mutableStateOf(0f) }
                 var oy by remember { mutableStateOf(0f) }
-                Image(
-                    bitmap = bmp.asImageBitmap(), contentDescription = "screenshot",
-                    modifier = Modifier.fillMaxWidth().height(300.dp)
-                        .graphicsLayer(scaleX = scale, scaleY = scale, translationX = ox, translationY = oy)
-                        .pointerInput(Unit) {
-                            detectTransformGestures { _, pan, zoom, _ ->
-                                scale = (scale * zoom).coerceIn(1f, 5f)
-                                ox += pan.x; oy += pan.y
+                Box(Modifier.fillMaxWidth().height(300.dp).clip(RoundedCornerShape(10.dp))) {
+                    Image(
+                        bitmap = bmp.asImageBitmap(), contentDescription = "screenshot",
+                        modifier = Modifier.fillMaxSize()
+                            .graphicsLayer(scaleX = scale, scaleY = scale, translationX = ox, translationY = oy)
+                            .pointerInput(Unit) {
+                                detectTransformGestures { _, pan, zoom, _ ->
+                                    scale = (scale * zoom).coerceIn(1f, 5f)
+                                    ox += pan.x; oy += pan.y
+                                }
                             }
-                        }
-                )
+                    )
+                }
             } else {
                 Text(Lang.t("Could not load image", "No se pudo cargar la imagen"), color = Color.White, modifier = Modifier.padding(24.dp))
             }
-            FilledTonalButton(onClick = onClose, modifier = Modifier.align(Alignment.BottomEnd).padding(4.dp)) { Text(Lang.t("Close", "Cerrar")) }
+            Spacer(Modifier.height(8.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                FilledTonalButton(
+                    onClick = { bytes?.let { shareScreenshot(ctx, it) } },
+                    enabled = bmp != null, modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 8.dp)
+                ) {
+                    Icon(Icons.Filled.Share, null, Modifier.size(16.dp)); Spacer(Modifier.width(5.dp))
+                    Text(Lang.t("Share", "Compartir"), maxLines = 1)
+                }
+                FilledTonalButton(
+                    onClick = {
+                        val ok = bytes != null && saveScreenshot(ctx, bytes)
+                        android.widget.Toast.makeText(ctx,
+                            if (ok) Lang.t("Saved to Gallery (Pictures/WorkspaceHelper)", "Guardada en la Galería (Pictures/WorkspaceHelper)")
+                            else Lang.t("Could not save", "No se pudo guardar"),
+                            android.widget.Toast.LENGTH_SHORT).show()
+                    },
+                    enabled = bmp != null, modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 8.dp)
+                ) {
+                    Icon(Icons.Filled.Download, null, Modifier.size(16.dp)); Spacer(Modifier.width(5.dp))
+                    Text(Lang.t("Save", "Guardar"), maxLines = 1)
+                }
+                FilledTonalButton(onClick = onClose, modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 8.dp)) {
+                    Text(Lang.t("Close", "Cerrar"), maxLines = 1)
+                }
+            }
         }
     }
 }
