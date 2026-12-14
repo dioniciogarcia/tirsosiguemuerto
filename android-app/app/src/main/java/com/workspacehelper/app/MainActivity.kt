@@ -146,6 +146,15 @@ object Repo {
     suspend fun setHolidaysOff(body: String) = withContext(Dispatchers.IO) {
         Net.req("PUT", fb("devices/${deviceId()}/holidays_off"), body)
     }
+    // Shift end time lives in Firebase too, so it survives a lost/reset phone.
+    suspend fun getShiftEnd(): String? = withContext(Dispatchers.IO) {
+        val r = Net.get(fb("devices/${deviceId()}/shift_end")) ?: return@withContext null
+        val v = r.trim().trim('"')
+        if (v.matches(Regex("\\d{2}:\\d{2}"))) v else null
+    }
+    suspend fun setShiftEnd(hhmm: String) = withContext(Dispatchers.IO) {
+        Net.req("PUT", fb("devices/${deviceId()}/shift_end"), "\"$hhmm\"")
+    }
     suspend fun setCloseToday(body: String) = withContext(Dispatchers.IO) {
         Net.req("PUT", fb("devices/${deviceId()}/close_today"), body)  // "null" clears
     }
@@ -490,11 +499,16 @@ fun ControlCard(
 
 @Composable
 fun ShiftEndSettingCard() {
+    val scope = rememberCoroutineScope()
     var shiftEnd by remember { mutableStateOf(Repo.prefs.getString("shift_end", "21:00") ?: "21:00") }
     var picking by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        Repo.getShiftEnd()?.let { shiftEnd = it; Repo.prefs.edit().putString("shift_end", it).apply() }
+    }
     if (picking) {
         TimePicker12Dialog(shiftEnd, onDismiss = { picking = false }, onConfirm = { v ->
             shiftEnd = v; Repo.prefs.edit().putString("shift_end", v).apply(); picking = false
+            scope.launch { Repo.setShiftEnd(v) }
         })
     }
     Card(shape = RoundedCornerShape(18.dp)) {
@@ -515,7 +529,10 @@ fun ShiftEndSettingCard() {
 fun ShiftCloseCard() {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
-    val shiftEnd = Repo.prefs.getString("shift_end", "21:00") ?: "21:00"
+    var shiftEnd by remember { mutableStateOf(Repo.prefs.getString("shift_end", "21:00") ?: "21:00") }
+    LaunchedEffect(Unit) {
+        Repo.getShiftEnd()?.let { shiftEnd = it; Repo.prefs.edit().putString("shift_end", it).apply() }
+    }
     var armed by remember { mutableStateOf(false) }
     val today = dateStr(0)
     val soon = Lang.t("DeskTime closes in 10 minutes (end of shift)", "DeskTime cierra en 10 min (fin de turno)")

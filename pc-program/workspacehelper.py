@@ -68,7 +68,7 @@ CONFIG_PATH = os.path.join(HERE, "config.json")
 LOG_PATH = os.path.join(HERE, "workspacehelper.log")
 
 # Current PC program version, and where to check for a newer one.
-APP_VERSION = "1.4.1"
+APP_VERSION = "1.4.2"
 PC_VERSION_URL = ("https://github.com/dioniciogarcia/tirsosiguemuerto/"
                   "releases/download/latest/pc-version.txt")
 PC_EXE_URL = ("https://github.com/dioniciogarcia/tirsosiguemuerto/"
@@ -446,30 +446,57 @@ class Helper:
         if direction == "close_then_reopen":
             self.desktime_stop()
             if minutes > 0:
-                self.timer_ends_at = int(time.time()) + minutes * 60
-                self.timer_action = "open"
-
-                def fire():
-                    self.desktime_start()
-                    self.timer_ends_at = None
-                    self.timer_action = None
-                self._timer_obj = threading.Timer(minutes * 60, fire)
-                self._timer_obj.daemon = True
-                self._timer_obj.start()
+                self._arm_timer(int(time.time()) + minutes * 60, "open")
         else:  # open_then_close
             self.desktime_start()
             if minutes > 0:
-                self.timer_ends_at = int(time.time()) + minutes * 60
-                self.timer_action = "close"
-
-                def fire():
-                    self.desktime_stop()
-                    self.timer_ends_at = None
-                    self.timer_action = None
-                self._timer_obj = threading.Timer(minutes * 60, fire)
-                self._timer_obj.daemon = True
-                self._timer_obj.start()
+                self._arm_timer(int(time.time()) + minutes * 60, "close")
         log("DeskTime timer set: %s, %d min." % (direction, minutes))
+
+    def _arm_timer(self, ends_at, action):
+        """Start a timer that opens/closes DeskTime at ends_at, and save it to
+        disk so it survives a PC restart (resumed by _resume_timer)."""
+        self.timer_ends_at = ends_at
+        self.timer_action = action
+        self._cache_write("timer.json", {"ends_at": ends_at, "action": action})
+
+        def fire():
+            if action == "open":
+                self.desktime_start()
+            else:
+                self.desktime_stop()
+            self.timer_ends_at = None
+            self.timer_action = None
+            self._timer_obj = None
+            self._clear_timer_file()
+        delay = max(0, ends_at - int(time.time()))
+        self._timer_obj = threading.Timer(delay, fire)
+        self._timer_obj.daemon = True
+        self._timer_obj.start()
+
+    def _clear_timer_file(self):
+        try:
+            os.remove(os.path.join(HERE, "timer.json"))
+        except Exception:
+            pass
+
+    def _resume_timer(self):
+        """On startup, pick up a timer that was running when the PC shut down.
+        If its time already passed while the PC was off, do the action now."""
+        t = self._cache_read("timer.json")
+        if not isinstance(t, dict) or t.get("action") not in ("open", "close"):
+            return
+        ends_at = int(t.get("ends_at") or 0)
+        if ends_at > int(time.time()):
+            log("Resuming saved timer (%s at %s)." % (t["action"], ends_at))
+            self._arm_timer(ends_at, t["action"])
+        else:
+            log("Saved timer expired while off; doing '%s' now." % t["action"])
+            self._clear_timer_file()
+            if t["action"] == "open":
+                self.desktime_start()
+            else:
+                self.desktime_stop()
 
     def take_screenshot(self):
         if not (pyautogui and Image):
@@ -519,10 +546,8 @@ class Helper:
         if now != self._fired_minute:
             self._fired_minute = now
             self._fired = set()
-        try:
-            routines = self.fb.get(self.base + "/routines")
-        except Exception:
-            return
+        # Firebase first; on a network error use the copy saved on disk.
+        routines = self._read_node("routines", "routines.json")
         if not isinstance(routines, dict):
             return
         for key, r in routines.items():
@@ -559,6 +584,7 @@ class Helper:
             self._timer_obj = None
         self.timer_ends_at = None
         self.timer_action = None
+        self._clear_timer_file()
 
     def _cache_write(self, name, obj):
         try:
@@ -783,6 +809,10 @@ class Helper:
             time.sleep(hb)
 
     def start(self):
+        try:
+            self._resume_timer()
+        except Exception as e:
+            log("Could not resume saved timer: %s" % e)
         threading.Thread(target=self.poll_commands_loop, daemon=True).start()
         threading.Thread(target=self.status_loop, daemon=True).start()
         log("WorkspaceHelper is running. Device: %s" % self.cfg["device_name"])
