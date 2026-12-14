@@ -21,6 +21,9 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -996,13 +999,27 @@ fun TimePicker12Dialog(initial: String, onDismiss: () -> Unit, onConfirm: (Strin
                     fontSize = 30.sp, fontWeight = FontWeight.Bold, color = Violet2)
                 Spacer(Modifier.height(16.dp))
                 StepRow(Lang.t("Hour", "Hora"), "%d".format(hour12),
-                    { hour12 = if (hour12 == 1) 12 else hour12 - 1 },
-                    { hour12 = if (hour12 == 12) 1 else hour12 + 1 })
+                    onMinus = { hour12 = if (hour12 == 1) 12 else hour12 - 1 },
+                    onPlus = { hour12 = if (hour12 == 12) 1 else hour12 + 1 },
+                    range = 1..12, onTyped = { hour12 = it })
                 Spacer(Modifier.height(10.dp))
                 StepRow(Lang.t("Minute", "Minuto"), "%02d".format(minute),
-                    { minute = (minute + 55) % 60 },
-                    { minute = (minute + 5) % 60 })
-                Spacer(Modifier.height(16.dp))
+                    onMinus = { minute = (minute + 59) % 60 },
+                    onPlus = { minute = (minute + 1) % 60 },
+                    range = 0..59, onTyped = { minute = it })
+                Spacer(Modifier.height(10.dp))
+                Row(Modifier.fillMaxWidth()) {
+                    listOf(0, 15, 30, 45).forEachIndexed { i, m ->
+                        FilterChip(selected = minute == m, onClick = { minute = m },
+                            label = { Text(":%02d".format(m)) },
+                            modifier = Modifier.weight(1f).padding(end = if (i < 3) 6.dp else 0.dp))
+                    }
+                }
+                Text(Lang.t("Hold +/– to go fast · tap a number to type it",
+                    "Mantén +/– para ir rápido · toca el número para escribirlo"),
+                    fontSize = 10.5.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center, modifier = Modifier.padding(top = 6.dp))
+                Spacer(Modifier.height(12.dp))
                 Row(Modifier.fillMaxWidth()) {
                     SegButton("AM", !isPm, Modifier.weight(1f)) { isPm = false }
                     Spacer(Modifier.width(8.dp))
@@ -1014,14 +1031,66 @@ fun TimePicker12Dialog(initial: String, onDismiss: () -> Unit, onConfirm: (Strin
 }
 
 @Composable
-private fun StepRow(label: String, value: String, onMinus: () -> Unit, onPlus: () -> Unit) {
+private fun StepRow(
+    label: String, value: String, onMinus: () -> Unit, onPlus: () -> Unit,
+    range: IntRange, onTyped: (Int) -> Unit
+) {
+    var typing by remember { mutableStateOf(false) }
+    if (typing) {
+        var text by remember { mutableStateOf("") }
+        val num = text.toIntOrNull()
+        val valid = num != null && num in range
+        AlertDialog(
+            onDismissRequest = { typing = false },
+            title = { Text(label) },
+            text = {
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = { v -> text = v.filter { it.isDigit() }.take(2) },
+                    singleLine = true,
+                    placeholder = { Text("${range.first}–${range.last}") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    isError = text.isNotEmpty() && !valid
+                )
+            },
+            confirmButton = {
+                TextButton(enabled = valid, onClick = { onTyped(num!!); typing = false }) { Text("OK") }
+            },
+            dismissButton = { TextButton(onClick = { typing = false }) { Text(Lang.t("Cancel", "Cancelar")) } }
+        )
+    }
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Text(label, fontSize = 14.sp, modifier = Modifier.weight(1f))
-        FilledTonalIconButton(onClick = onMinus) { Icon(Icons.Filled.Remove, "-") }
-        Text(value, fontSize = 22.sp, fontWeight = FontWeight.Bold,
-            textAlign = TextAlign.Center, modifier = Modifier.width(56.dp))
-        FilledTonalIconButton(onClick = onPlus) { Icon(Icons.Filled.Add, "+") }
+        RepeatIconButton(Icons.Filled.Remove, "-", onMinus)
+        Text(value, fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Violet2,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.width(60.dp).clip(RoundedCornerShape(8.dp))
+                .clickable { typing = true }.padding(vertical = 4.dp))
+        RepeatIconButton(Icons.Filled.Add, "+", onPlus)
     }
+}
+
+// A +/- button that steps once on tap and keeps stepping quickly while held.
+@Composable
+private fun RepeatIconButton(icon: ImageVector, desc: String, onStep: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    val step by rememberUpdatedState(onStep)
+    Box(
+        Modifier.size(44.dp).clip(RoundedCornerShape(99.dp))
+            .background(MaterialTheme.colorScheme.secondaryContainer)
+            .pointerInput(Unit) {
+                detectTapGestures(onPress = {
+                    val job = scope.launch {
+                        step()
+                        delay(400)
+                        while (true) { step(); delay(70) }
+                    }
+                    tryAwaitRelease()
+                    job.cancel()
+                })
+            },
+        contentAlignment = Alignment.Center
+    ) { Icon(icon, desc, tint = MaterialTheme.colorScheme.onSecondaryContainer) }
 }
 
 @Composable
