@@ -210,11 +210,42 @@ fun showBiometric(activity: FragmentActivity, subtitle: String, onOk: () -> Unit
     prompt.authenticate(info)
 }
 
+// Re-plan the 5-minute heads-up notifications in the background.
+fun replan(ctx: Context) {
+    val app = ctx.applicationContext
+    Thread { try { ReminderPlanner.plan(app) } catch (e: Exception) { } }.start()
+}
+
+// Background check every ~15 min: PC alerts + keeps reminders planned.
+fun ensureWorker(ctx: Context) {
+    try {
+        val w = PeriodicWorkRequest.Builder(StatusWorker::class.java, 15, TimeUnit.MINUTES).build()
+        WorkManager.getInstance(ctx).enqueueUniquePeriodicWork(
+            "status-check", ExistingPeriodicWorkPolicy.KEEP, w)
+    } catch (e: Exception) { }
+}
+
+fun notificationsAllowed(ctx: Context): Boolean =
+    androidx.core.app.NotificationManagerCompat.from(ctx).areNotificationsEnabled()
+
 class MainActivity : FragmentActivity() {
+    private val notifPermission =
+        registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.RequestPermission()) { }
+
+    override fun onResume() {
+        super.onResume()
+        if (Repo.isReady()) replan(this)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Repo.prefs = getSharedPreferences("wh", Context.MODE_PRIVATE)
         Lang.load()
+        Notif.ensureChannel(this)
+        if (android.os.Build.VERSION.SDK_INT >= 33 && !notificationsAllowed(this)) {
+            try { notifPermission.launch(android.Manifest.permission.POST_NOTIFICATIONS) } catch (e: Exception) { }
+        }
+        ensureWorker(this)
         setContent {
             var dark by remember { mutableStateOf(Repo.prefs.getString("theme", "dark") != "light") }
             WhTheme(dark) {
@@ -498,6 +529,106 @@ fun ControlCard(
 }
 
 @Composable
+private fun NotifCheckRow(ok: Boolean, label: String, onFix: () -> Unit) {
+    Row(Modifier.fillMaxWidth().padding(vertical = 3.dp), verticalAlignment = Alignment.CenterVertically) {
+        Icon(if (ok) Icons.Filled.CheckCircle else Icons.Filled.Error, null,
+            tint = if (ok) Green else Rose, modifier = Modifier.size(18.dp))
+        Spacer(Modifier.width(8.dp))
+        Text(label, fontSize = 12.5.sp, modifier = Modifier.weight(1f))
+        if (!ok) TextButton(onClick = onFix) { Text(Lang.t("Fix", "Arreglar")) }
+    }
+}
+
+@Composable
+fun NotificationsCard() {
+    val ctx = LocalContext.current
+    val pkg = ctx.packageName
+    fun exactOk(): Boolean =
+        if (android.os.Build.VERSION.SDK_INT >= 31)
+            (ctx.getSystemService(Context.ALARM_SERVICE) as android.app.AlarmManager).canScheduleExactAlarms()
+        else true
+    fun batteryOk(): Boolean =
+        (ctx.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager).isIgnoringBatteryOptimizations(pkg)
+
+    var notifOk by remember { mutableStateOf(notificationsAllowed(ctx)) }
+    var alarmOk by remember { mutableStateOf(exactOk()) }
+    var battOk by remember { mutableStateOf(batteryOk()) }
+    var reminders by remember { mutableStateOf(Repo.prefs.getBoolean("reminders_enabled", true)) }
+    // Re-check while visible, so it updates after coming back from system settings.
+    LaunchedEffect(Unit) {
+        while (true) {
+            notifOk = notificationsAllowed(ctx); alarmOk = exactOk(); battOk = batteryOk()
+            delay(1500)
+        }
+    }
+    fun open(i: android.content.Intent) {
+        try { ctx.startActivity(i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)) } catch (e: Exception) {
+            try {
+                ctx.startActivity(android.content.Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    android.net.Uri.parse("package:$pkg")).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
+            } catch (e2: Exception) { }
+        }
+    }
+    val allGood = notifOk && alarmOk && battOk
+
+    Card(
+        shape = RoundedCornerShape(18.dp),
+        colors = if (allGood) CardDefaults.cardColors()
+                 else CardDefaults.cardColors(containerColor = Color(0xFF2A1619))
+    ) {
+        Column(Modifier.padding(16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Filled.Notifications, null, modifier = Modifier.size(18.dp),
+                    tint = if (allGood) Green else Rose)
+                Spacer(Modifier.width(8.dp))
+                Text(Lang.t("Notifications", "Notificaciones"), fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                Text(if (allGood) Lang.t("Working", "Funcionando") else Lang.t("Needs attention", "Requiere atención"),
+                    fontSize = 11.sp, color = if (allGood) Green else Rose, fontWeight = FontWeight.SemiBold)
+            }
+            Spacer(Modifier.height(8.dp))
+
+            NotifCheckRow(notifOk, Lang.t("Notifications allowed", "Notificaciones permitidas")) {
+                open(android.content.Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                    .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, pkg))
+            }
+            NotifCheckRow(alarmOk, Lang.t("On-time alarms allowed", "Alarmas puntuales permitidas")) {
+                if (android.os.Build.VERSION.SDK_INT >= 31)
+                    open(android.content.Intent(android.provider.Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
+                        android.net.Uri.parse("package:$pkg")))
+            }
+            NotifCheckRow(battOk, Lang.t("Not limited by battery saver", "Sin límite del ahorro de batería")) {
+                open(android.content.Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    android.net.Uri.parse("package:$pkg")))
+            }
+
+            Spacer(Modifier.height(6.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(Lang.t("5-minute heads-ups", "Avisos 5 minutos antes"), fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                    Text(Lang.t("Before every open, close, lunch and routine",
+                        "Antes de cada apertura, cierre, almuerzo y rutina"),
+                        fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                Switch(checked = reminders, onCheckedChange = {
+                    reminders = it; Repo.prefs.edit().putBoolean("reminders_enabled", it).apply(); replan(ctx)
+                })
+            }
+            Spacer(Modifier.height(8.dp))
+            OutlinedButton(onClick = {
+                Notif.battery(ctx, Lang.t("Test notification - WorkspaceHelper alerts are working",
+                    "Notificación de prueba - las alertas de WorkspaceHelper funcionan"))
+                if (!notificationsAllowed(ctx))
+                    android.widget.Toast.makeText(ctx, Lang.t("Notifications are blocked - tap Fix",
+                        "Las notificaciones están bloqueadas - toca Arreglar"), android.widget.Toast.LENGTH_LONG).show()
+            }, modifier = Modifier.fillMaxWidth()) {
+                Text(Lang.t("Send test notification", "Enviar notificación de prueba"))
+            }
+        }
+    }
+}
+
+@Composable
 fun ShiftEndSettingCard() {
     val scope = rememberCoroutineScope()
     var shiftEnd by remember { mutableStateOf(Repo.prefs.getString("shift_end", "21:00") ?: "21:00") }
@@ -535,7 +666,7 @@ fun ShiftCloseCard() {
     }
     var armed by remember { mutableStateOf(false) }
     val today = dateStr(0)
-    val soon = Lang.t("DeskTime closes in 10 minutes (end of shift)", "DeskTime cierra en 10 min (fin de turno)")
+    val soon = Lang.t("DeskTime closes in 5 minutes (end of shift)", "DeskTime cierra en 5 minutos (fin de turno)")
     val closed = Lang.t("DeskTime closed - end of shift", "DeskTime cerrado - fin de turno")
 
     Card(shape = RoundedCornerShape(18.dp)) {
@@ -555,7 +686,7 @@ fun ShiftCloseCard() {
             }
             if (armed) {
                 TextButton(onClick = {
-                    scope.launch { Repo.setCloseToday("null") }
+                    scope.launch { Repo.setCloseToday("null"); replan(ctx) }
                     AlarmScheduler.cancel(ctx, AlarmScheduler.SHIFT_SOON)
                     AlarmScheduler.cancel(ctx, AlarmScheduler.SHIFT_CLOSED)
                     armed = false
@@ -569,8 +700,8 @@ fun ShiftCloseCard() {
                             android.widget.Toast.LENGTH_SHORT).show()
                         return@Button
                     }
-                    scope.launch { Repo.setCloseToday("""{"date":"$today","time":"$shiftEnd"}""") }
-                    AlarmScheduler.schedule(ctx, AlarmScheduler.SHIFT_SOON, ms - 10 * 60 * 1000L, soon)
+                    scope.launch { Repo.setCloseToday("""{"date":"$today","time":"$shiftEnd"}"""); replan(ctx) }
+                    AlarmScheduler.schedule(ctx, AlarmScheduler.SHIFT_SOON, ms - 5 * 60 * 1000L, soon)
                     AlarmScheduler.schedule(ctx, AlarmScheduler.SHIFT_CLOSED, ms, closed)
                     armed = true
                 }) { Text(Lang.t("Schedule", "Programar")) }
@@ -631,10 +762,8 @@ fun LunchTodayCard(cmd: (String, String) -> Unit, authThen: (String, () -> Unit)
             authThen(confirmSubtitle) {
                 val h = v.split(":")[0].toInt(); val mm = v.split(":")[1]
                 val open = "%02d:%s".format((h + 1) % 24, mm)
-                scope.launch { Repo.setLunchOnce("""{"date":"$today","close":"$v","open":"$open"}"""); reload() }
-                val openMs = todayAtMillis(open)
-                AlarmScheduler.schedule(ctx, AlarmScheduler.LUNCH_SOON, openMs - 5 * 60 * 1000L, soonMsg)
-                AlarmScheduler.schedule(ctx, AlarmScheduler.LUNCH_OPEN, openMs, openMsg)
+                scope.launch { Repo.setLunchOnce("""{"date":"$today","close":"$v","open":"$open"}"""); reload(); replan(ctx) }
+                AlarmScheduler.schedule(ctx, AlarmScheduler.LUNCH_OPEN, todayAtMillis(open), openMsg)
             }
         })
     }
@@ -657,8 +786,7 @@ fun LunchTodayCard(cmd: (String, String) -> Unit, authThen: (String, () -> Unit)
                 }
                 if (range != null) {
                     TextButton(onClick = {
-                        scope.launch { Repo.setLunchOnce("null"); reload() }
-                        AlarmScheduler.cancel(ctx, AlarmScheduler.LUNCH_SOON)
+                        scope.launch { Repo.setLunchOnce("null"); reload(); replan(ctx) }
                         AlarmScheduler.cancel(ctx, AlarmScheduler.LUNCH_OPEN)
                     }) { Text(Lang.t("Clear", "Quitar")) }
                 }
@@ -898,6 +1026,9 @@ fun SettingsScreen(dark: Boolean, onTheme: (Boolean) -> Unit, onEditConnection: 
         Text(Lang.t("Settings", "Ajustes"), fontSize = 22.sp, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(14.dp))
 
+        NotificationsCard()
+        Spacer(Modifier.height(12.dp))
+
         Card(shape = RoundedCornerShape(18.dp)) {
             Column(Modifier.padding(16.dp)) {
                 Text(Lang.t("Language", "Idioma"), fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
@@ -951,15 +1082,9 @@ fun SettingsScreen(dark: Boolean, onTheme: (Boolean) -> Unit, onEditConnection: 
         ToggleCard(Lang.t("PC alerts", "Alertas de la PC"), Lang.t("Offline, battery and charging alerts", "Desconexión, batería y carga"), notif) {
             notif = it; Repo.prefs.edit().putBoolean("notif_enabled", it).apply()
             try {
-                if (it) {
-                    if (android.os.Build.VERSION.SDK_INT >= 33)
-                        permLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
-                    val w = PeriodicWorkRequest.Builder(StatusWorker::class.java, 15, TimeUnit.MINUTES).build()
-                    WorkManager.getInstance(ctx).enqueueUniquePeriodicWork(
-                        "status-check", ExistingPeriodicWorkPolicy.UPDATE, w)
-                } else {
-                    WorkManager.getInstance(ctx).cancelUniqueWork("status-check")
-                }
+                if (it && android.os.Build.VERSION.SDK_INT >= 33 && !notificationsAllowed(ctx))
+                    permLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+                ensureWorker(ctx)
             } catch (e: Exception) { /* never crash the toggle */ }
         }
         Spacer(Modifier.height(12.dp))
@@ -1230,6 +1355,7 @@ fun usHolidays(year: Int): List<Pair<String, String>> {
 
 @Composable
 fun HolidaysCard() {
+    val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var off by remember { mutableStateOf(setOf<String>()) }
     val today = dateStr(0)
@@ -1248,7 +1374,7 @@ fun HolidaysCard() {
     fun persist(newSet: Set<String>) {
         off = newSet
         val body = "[" + newSet.sorted().joinToString(",") { "\"$it\"" } + "]"
-        scope.launch { Repo.setHolidaysOff(body) }
+        scope.launch { Repo.setHolidaysOff(body); replan(ctx) }
     }
 
     Card(shape = RoundedCornerShape(18.dp)) {
@@ -1385,7 +1511,7 @@ fun WorkScheduleCard() {
             Spacer(Modifier.height(12.dp))
             Button(onClick = {
                 val body = """{"enabled":$enabled,"open":"$openT","close":"$closeT","lunch_enabled":$lunchEnabled,"lunch_start":"$lunchStart","lunch_end":"$lunchEnd","days":[${days.sorted().joinToString(",")}]}"""
-                scope.launch { Repo.setSchedule(body); justSaved = true }
+                scope.launch { Repo.setSchedule(body); justSaved = true; replan(ctx) }
             }, modifier = Modifier.fillMaxWidth()) {
                 Text(if (justSaved) Lang.t("Saved ✓", "Guardado ✓") else Lang.t("Save schedule", "Guardar horario"))
             }
@@ -1413,7 +1539,7 @@ fun RoutinesCard() {
         "shutdown" to Lang.t("Shut down PC", "Apagar PC"))
     val dayLetters = listOf("M", "T", "W", "T", "F", "S", "S")
     fun actionLabel(a: String) = actions.firstOrNull { it.first == a }?.second ?: a
-    fun reload() { scope.launch { routines = Repo.getRoutines() } }
+    fun reload() { scope.launch { routines = Repo.getRoutines(); replan(ctx) } }
     LaunchedEffect(Unit) { reload() }
 
     Card(shape = RoundedCornerShape(18.dp)) {

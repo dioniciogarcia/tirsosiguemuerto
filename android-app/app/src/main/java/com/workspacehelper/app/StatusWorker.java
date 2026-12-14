@@ -21,6 +21,8 @@ public class StatusWorker extends Worker {
     public Result doWork() {
         Context ctx = getApplicationContext();
         SharedPreferences pr = ctx.getSharedPreferences("wh", Context.MODE_PRIVATE);
+        // Keep the 5-minute heads-ups up to date (independent of "PC alerts").
+        try { ReminderPlanner.plan(ctx); } catch (Exception ignored) {}
         if (!pr.getBoolean("notif_enabled", false)) return Result.success();
         String url = pr.getString("url", "");
         String secret = pr.getString("secret", "");
